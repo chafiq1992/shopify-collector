@@ -36,6 +36,41 @@ def test_casa_bare_reference_and_external_merchant_reconcile_with_wrapped_cells(
     assert result["rows"][2]["total"] == 245
 
 
+def test_maberr_pdf_keeps_numbered_shipments_and_printed_totals(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    pages = [
+        (1, """
+            Maberr.ma
+            Client : Example Merchant     Facture : P-FCT-271126-0123456-12-3456
+            Date : 2026-11-27 02:46:23
+            Colis : 3     Total : 430 DH
+            1 7-123456 2026-11-25 2026-11-26 Livré Temara 300 DH 15 DH 285 DH
+            0600000001
+            2 9-91234 2026-11-25 2026-11-26 Livré Rabat 170 DH 25 DH 145 DH
+        """),
+        (2, """
+            0600000002
+            3 7-123457 2026-11-25 2026-11-26 Livré Sidi Allal 15 DH 15 DH 0 DH
+            Bahraoui
+            0600000003
+            Total 485 DH 55 DH 430 DH
+            Total Brut 485 DH Frais 55 DH Autres frais 0 DH Total Net 430 DH
+        """),
+    ]
+    result = asyncio.run(parser.parse_invoice_from_pages(pages))
+    assert result["company"] == "Maberr.ma"
+    assert result["invoiceNumber"] == "P-FCT-271126-0123456-12-3456"
+    assert result["merchant"] == "Example Merchant"
+    assert result["validation"]["complete"] is True
+    assert result["validation"]["expectedRows"] == 3
+    assert (result["totalBrut"], result["totalFees"], result["totalNet"]) == (485, 55, 430)
+    assert [row["sendCode"] for row in result["rows"]] == ["7-123456", "9-91234", "7-123457"]
+    assert [row["sourceRow"] for row in result["rows"]] == [1, 2, 3]
+    assert result["rows"][1]["phone"] == "0600000002"
+    assert result["rows"][2]["city"] == "Sidi Allal Bahraoui"
+    assert result["rows"][2]["total"] == 0
+
+
 def test_livre24_all_pages_columns_duplicate_orders_and_wrapped_totals():
     rows = [f"{'17-125' if i == 43 else '7-'+str(160000+i%60)}\n"
             f"{i} 0600000000 Al Hoceima 22/08/2026 Livré 200 DH 25 DH\nL24-22082026-{1000000+i}"

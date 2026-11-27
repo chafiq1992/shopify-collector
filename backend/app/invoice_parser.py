@@ -171,7 +171,7 @@ def _extract_amount(text: str, label: str) -> Optional[float]:
 def _extract_invoice_metadata(text: str, company: str) -> Dict[str, Any]:
     parsed = _base_invoice_result(company)
     m_invoice = re.search(
-        r"(?:Facture(?:\s+client\s+N\S*)?|Invoice)\s*:?\s*([A-Z]{2,5}-[A-Za-z0-9-]+)",
+        r"(?:Facture(?:\s+client\s+N\S*)?|Invoice)\s*:?\s*((?:P-FCT|[A-Z]{2,5})-[A-Za-z0-9-]+)",
         text,
         re.IGNORECASE,
     )
@@ -207,6 +207,7 @@ def _extract_invoice_metadata(text: str, company: str) -> Dict[str, Any]:
 def _detect_company(text: str) -> Optional[str]:
     key = _normalize_company_key(text)
     candidates = (
+        ("maberr.ma", "Maberr.ma"),
         ("12livery", "12Livery"),
         ("glog", "G-Log"),
         ("g-log", "G-Log"),
@@ -445,7 +446,7 @@ def _parse_invoice_deterministically(pages: List[Tuple[int, str]]) -> Optional[D
     if not text:
         return None
 
-    for parser in (_parse_lionex_invoice, _parse_numbered_twelve, _parse_livre24_pdf, _parse_glog, _parse_yfd_invoice, _parse_oscario_invoice, _parse_tcpdf_invoice):
+    for parser in (_parse_lionex_invoice, _parse_numbered_tcpdf_invoice, _parse_livre24_pdf, _parse_glog, _parse_yfd_invoice, _parse_oscario_invoice, _parse_tcpdf_invoice):
         parsed = parser(text)
         if parsed is not None:
             _fill_column_cities(parsed, pages)
@@ -495,9 +496,9 @@ def _parse_lionex_invoice(text: str) -> Optional[Dict[str, Any]]:
     return parsed
 
 
-def _parse_numbered_twelve(text: str) -> Optional[Dict[str, Any]]:
+def _parse_numbered_tcpdf_invoice(text: str) -> Optional[Dict[str, Any]]:
     company = _detect_company(text)
-    if company not in {"12Livery", "Casa"}:
+    if company not in {"12Livery", "Casa", "Maberr.ma"}:
         return None
     parsed = _extract_invoice_metadata(text, company)
     # A row starts with its printed ordinal, reference and pickup date. References
@@ -510,7 +511,7 @@ def _parse_numbered_twelve(text: str) -> Optional[Dict[str, Any]]:
         if row:
             # Casa wraps two-digit ordinals across lines, including page breaks.
             # Preserve shipment boundaries via reference + date instead.
-            if company == "12Livery":
+            if company != "Casa":
                 row["sourceRow"] = int(match[1])
             dates = re.findall(_DATE_PATTERN, segment)
             row["pickupDate"] = dates[0] if dates else None
@@ -528,7 +529,8 @@ def _parse_numbered_twelve(text: str) -> Optional[Dict[str, Any]]:
             elif len(money) >= 3:
                 row["total"] = _safe_float(money[2][1])
                 # A wrapped city can have its second line below the money cells.
-                tail = re.split(r"\b(?:Total|Sauf|Powered|Code)\b|N[°º]", segment[money[2].end():], maxsplit=1)[0].strip()
+                tail = re.split(r"\b(?:Total|Sauf|Powered|Code)\b|N[°º]", segment[money[2].end():], maxsplit=1)[0]
+                tail = re.sub(r"\b0\d{9}\b", "", tail).strip()
                 if tail and re.fullmatch(r"[A-Za-zÀ-ÿ -]+", tail):
                     row["city"] = f"{row['city'] or ''} {tail}".strip()
             parsed["rows"].append(row)
