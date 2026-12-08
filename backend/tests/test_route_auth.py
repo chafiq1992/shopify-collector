@@ -131,6 +131,7 @@ PROTECTED_CALLS = [
     # The proxy attaches the delivery app's admin token to what it forwards.
     ("GET", "/api/delivery/ext/admin/merchants", None),
     ("POST", "/api/delivery-unsent/retry", {"store": "irrakids", "order_number": "173396"}),
+    ("POST", "/api/delivery-cross-store/link", {"primary_store": "irrakids", "primary_order_number": "10001", "linked_orders": [{"order_gid": GID, "order_number": "20002", "store": "irranova"}]}),
     ("POST", "/api/delivery/ext/admin/merchant-notes/create", {}),
     ("PUT", "/api/delivery/admin/orders/1", {}),
     ("DELETE", "/api/delivery/admin/orders/1", None),

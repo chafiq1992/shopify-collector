@@ -328,8 +328,13 @@ async def check_label_readiness(
             if item is None:
                 return _not_ready(409, "not_in_note", f"Envoy {code} no longer contains this order. Reopen it before printing.")
             item_order = _normalize_order_name(item.get("orderName") or item.get("order_name"))
+            linked_orders = {
+                _normalize_order_name(v)
+                for v in (item.get("linkedOrderNames") or item.get("linked_order_names") or [])
+                if _normalize_order_name(v)
+            }
             expected_order = _normalize_order_name(order_number)
-            if item_order and expected_order and item_order != expected_order:
+            if item_order and expected_order and expected_order != item_order and expected_order not in linked_orders:
                 return _not_ready(409, "order_mismatch", "The delivery order does not match this Shopify order. Reopen it before printing.")
             partner_api = bool(note.get("partnerId"))
             if partner_api and item.get("sentOk") is not True:
@@ -446,7 +451,185 @@ async def find_delivery_order(
             if response.status_code >= 400:
                 return {"ok": False, "reason": "delivery_http_error", "status": response.status_code}
             rows = (response.json() or {}).get("rows") or []
-            found = any(_normalize_order_name(row.get("orderName")) == order for row in rows if isinstance(row, dict))
+            def _row_matches_order(row: dict[str, Any]) -> bool:
+                if _normalize_order_name(row.get("orderName")) == order:
+                    return True
+                linked_names = row.get("linkedOrderNames") or row.get("linked_order_names") or []
+                return any(_normalize_order_name(name) == order for name in linked_names)
+
+            found = any(_row_matches_order(row) for row in rows if isinstance(row, dict))
             return {"ok": True, "found": found}
     except Exception as exc:
         return {"ok": False, "reason": "delivery_request_failed", "error_type": type(exc).__name__}
+
+
+def _extract_shopify_numeric_id(value: Any) -> str | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("gid://shopify/Order/"):
+        raw = raw.rsplit("/", 1)[-1].strip()
+    return raw if raw.isdigit() else (raw or None)
+
+
+async def link_orders_in_delivery(
+    *,
+    delivery_url: str,
+    admin_token: str,
+    primary_store: str,
+    primary_order_number: str,
+    linked_orders: list[dict[str, Any]],
+    delivery_order_id: int | None = None,
+    combined_cash_amount: float | None = None,
+    price_reason: str | None = None,
+    source: str = "shopify_collector",
+    client_factory: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Register or update cross-store linked secondary orders on the primary Irrakids order.
+
+    Called BEFORE fulfilling the secondary Shopify store so Delivery suppresses
+    the secondary store's webhook immediately, and called again (idempotently)
+    once the primary Delivery order exists so combined price and notes stay synced.
+    """
+    base_url = str(delivery_url or "").strip().rstrip("/")
+    token = str(admin_token or "").strip()
+    merchant_id = merchant_id_for_store(primary_store)
+    primary_clean = _normalize_order_name(primary_order_number)
+    if not base_url or not token or merchant_id is None or not primary_clean:
+        return {"ok": False, "reason": "not_configured"}
+    if not linked_orders:
+        return {"ok": False, "reason": "no_linked_orders"}
+
+    formatted_links: list[dict[str, Any]] = []
+    for item in linked_orders:
+        if not isinstance(item, dict):
+            continue
+        num = _normalize_order_name(item.get("order_number") or item.get("order_name") or item.get("orderName"))
+        if not num:
+            continue
+        l_store = str(item.get("store") or "irranova").strip().lower() or "irranova"
+        entry: dict[str, Any] = {
+            "order_name": f"#{num}",
+            "store": l_store,
+        }
+        linked_mid = item.get("linked_merchant_id") or merchant_id_for_store(l_store)
+        if linked_mid:
+            entry["linked_merchant_id"] = int(linked_mid)
+        shopify_id = _extract_shopify_numeric_id(item.get("shopify_order_id") or item.get("order_gid"))
+        if shopify_id:
+            entry["shopify_order_id"] = shopify_id
+        shop_domain = str(item.get("shopify_shop_domain") or "").strip().lower()
+        if shop_domain:
+            entry["shopify_shop_domain"] = shop_domain
+        if item.get("cash_amount") is not None:
+            try:
+                entry["cash_amount"] = float(item["cash_amount"])
+            except (TypeError, ValueError):
+                pass
+        desc = str(item.get("description") or "").strip()
+        if desc:
+            entry["description"] = desc
+        formatted_links.append(entry)
+
+    if not formatted_links:
+        return {"ok": False, "reason": "no_valid_linked_orders"}
+
+    payload: dict[str, Any] = {
+        "merchant_id": int(merchant_id),
+        "primary_order_name": f"#{primary_clean}",
+        "linked_orders": formatted_links,
+        "source": source,
+    }
+    if delivery_order_id:
+        payload["primary_order_id"] = int(delivery_order_id)
+    if combined_cash_amount is not None:
+        payload["combined_cash_amount"] = float(combined_cash_amount)
+    if price_reason:
+        payload["price_reason"] = str(price_reason).strip()
+
+    endpoint = (
+        f"{base_url}/ext/admin/orders/{int(delivery_order_id)}/link"
+        if delivery_order_id
+        else f"{base_url}/ext/admin/orders/link"
+    )
+    headers = {"X-Admin-Token": token}
+    factory = client_factory or httpx.AsyncClient
+    try:
+        async with factory(timeout=20.0) as client:
+            resp = await client.post(endpoint, headers=headers, json=payload)
+            body = {}
+            try:
+                body = resp.json() or {}
+            except Exception:
+                body = {}
+            if resp.status_code >= 400:
+                detail = str(body.get("detail") or body.get("message") or f"HTTP {resp.status_code}").strip()
+                return {
+                    "ok": False,
+                    "status": resp.status_code,
+                    "reason": "delivery_link_rejected",
+                    "detail": detail,
+                }
+            return {
+                "ok": True,
+                "status": resp.status_code,
+                **body,
+            }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "reason": "delivery_request_failed",
+            "detail": f"Could not reach Delivery to link orders ({type(exc).__name__})",
+        }
+
+
+async def update_delivery_order_price(
+    *,
+    delivery_url: str,
+    admin_token: str,
+    delivery_order_id: int,
+    cash_amount: float,
+    reason: str | None = None,
+    source: str = "shopify_collector",
+    client_factory: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Persist corrected pre-dispatch COD price on a Delivery order."""
+    base_url = str(delivery_url or "").strip().rstrip("/")
+    token = str(admin_token or "").strip()
+    if not base_url or not token or not delivery_order_id:
+        return {"ok": False, "reason": "not_configured"}
+    payload: dict[str, Any] = {
+        "cash_amount": float(cash_amount),
+        "source": source,
+    }
+    if reason:
+        payload["reason"] = str(reason).strip()
+    headers = {"X-Admin-Token": token}
+    factory = client_factory or httpx.AsyncClient
+    try:
+        async with factory(timeout=15.0) as client:
+            resp = await client.put(
+                f"{base_url}/ext/admin/orders/{int(delivery_order_id)}/price",
+                headers=headers,
+                json=payload,
+            )
+            body = {}
+            try:
+                body = resp.json() or {}
+            except Exception:
+                body = {}
+            if resp.status_code >= 400:
+                detail = str(body.get("detail") or body.get("message") or f"HTTP {resp.status_code}").strip()
+                return {
+                    "ok": False,
+                    "status": resp.status_code,
+                    "reason": "price_update_rejected",
+                    "detail": detail,
+                }
+            return {"ok": True, **body}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "reason": "delivery_request_failed",
+            "detail": f"Could not update order price ({type(exc).__name__})",
+        }

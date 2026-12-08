@@ -4,10 +4,12 @@ from backend.app.delivery_sync import (
     check_label_readiness,
     delivery_store_keys,
     find_delivery_order,
+    link_orders_in_delivery,
     list_unsent_queue_rows,
     merchant_id_for_store,
     prepare_delivery_label,
     sync_fulfilled_order_to_delivery,
+    update_delivery_order_price,
 )
 
 
@@ -103,6 +105,9 @@ class _RoutedClient:
 
     async def post(self, url, **kwargs):
         return self._answer("POST", url, kwargs)
+
+    async def put(self, url, **kwargs):
+        return self._answer("PUT", url, kwargs)
 
 
 def _label_routes(queue_items, assign=None):
@@ -292,6 +297,97 @@ class UnsentListTests(unittest.IsolatedAsyncioTestCase):
             client_factory=lambda **kwargs: _RoutedClient(routes, [], **kwargs),
         )
         self.assertEqual(none, {"ok": True, "found": False})
+
+    async def test_cross_store_link_price_update_and_linked_readiness(self):
+        calls = []
+        routes = {
+            ("POST", "/ext/admin/orders/link"): _Response({
+                "ok": True,
+                "mode": "pending",
+                "displayOrderName": "#10001 + #20002",
+                "linkedOrders": [{"orderName": "#20002", "store": "irranova", "cashAmount": 150.0}],
+            }),
+            ("PUT", "/ext/admin/orders/4242/price"): _Response({
+                "ok": True,
+                "cashAmount": 350.0,
+            }),
+            ("GET", "/ext/admin/envoy-notes/for-order/4242"): _Response({
+                "code": "EN-1",
+                "company": "Speedaf",
+                "companyShort": "SPD",
+            }),
+            ("GET", "/admin/envoy-notes/EN-1"): _Response({
+                "code": "EN-1",
+                "company": "Speedaf",
+                "partnerId": 5,
+                "items": [{
+                    "orderId": 4242,
+                    "orderName": "#10001",
+                    "linkedOrderNames": ["#20002"],
+                    "sentOk": True,
+                }],
+            }),
+            ("GET", "/admin/orders"): _Response({
+                "rows": [{"orderName": "#10001", "linkedOrderNames": ["#20002"]}],
+            }),
+        }
+        client_factory = lambda **kwargs: _RoutedClient(routes, calls, **kwargs)
+
+        link_res = await link_orders_in_delivery(
+            delivery_url="https://delivery.example/",
+            admin_token="test-token",
+            primary_store="irrakids",
+            primary_order_number="#10001",
+            linked_orders=[{
+                "order_number": "#20002",
+                "order_gid": "gid://shopify/Order/88820002",
+                "store": "irranova",
+                "shopify_shop_domain": "fdd92b-2e.myshopify.com",
+                "cash_amount": 150.0,
+                "description": "Irranova Dress",
+            }],
+            combined_cash_amount=350.0,
+            client_factory=client_factory,
+        )
+        self.assertTrue(link_res["ok"])
+        self.assertEqual(link_res["displayOrderName"], "#10001 + #20002")
+        link_body = calls[0][2]["json"]
+        self.assertEqual(link_body["merchant_id"], 7)
+        self.assertEqual(link_body["primary_order_name"], "#10001")
+        self.assertEqual(link_body["combined_cash_amount"], 350.0)
+        self.assertEqual(link_body["linked_orders"][0]["linked_merchant_id"], 9)
+        self.assertEqual(link_body["linked_orders"][0]["shopify_order_id"], "88820002")
+        self.assertEqual(link_body["linked_orders"][0]["shopify_shop_domain"], "fdd92b-2e.myshopify.com")
+
+        price_res = await update_delivery_order_price(
+            delivery_url="https://delivery.example/",
+            admin_token="test-token",
+            delivery_order_id=4242,
+            cash_amount=350.0,
+            reason="Combined COD",
+            client_factory=client_factory,
+        )
+        self.assertTrue(price_res["ok"])
+        self.assertEqual(calls[1][2]["json"]["cash_amount"], 350.0)
+
+        ready = await check_label_readiness(
+            delivery_url="https://delivery.example/",
+            admin_token="test-token",
+            delivery_order_id="4242",
+            envoy_code="EN-1",
+            order_number="20002",
+            client_factory=client_factory,
+        )
+        self.assertTrue(ready["ok"])
+
+        found = await find_delivery_order(
+            delivery_url="https://delivery.example/",
+            admin_token="test-token",
+            store_key="irrakids",
+            order_number="20002",
+            client_factory=client_factory,
+        )
+        self.assertEqual(found, {"ok": True, "found": True})
 
 
 async def _record_sleep(sleeps, delay):

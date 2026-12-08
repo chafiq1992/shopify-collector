@@ -15,6 +15,18 @@ import {
   normalizeDeliveryQueueRow,
   parseMerchantOrderReference,
 } from "../lib/deliveryQueueRecovery";
+import {
+  calculateCombinedCashAmount,
+  canDispatchWithPriceCheck,
+  envoyItemMatchesOrderOrLinked,
+  extractLinkedOrdersFromEnvoyItem,
+  formatCombinedDisplayName,
+  formatMoney,
+  isCombinedPriceConfirmationRequired,
+  roundMoney,
+  summarizeOrderItemsDescription,
+  toAmountNumber,
+} from "../lib/crossStoreCombine";
 
 const LS_MERCHANT = "dlvMerchantId";
 const LS_ORDER_MAP = "dlvOrderIdMap";
@@ -285,11 +297,18 @@ function CityDropdown({ value, onChange, options, placeholder = "City", classNam
   );
 }
 
-export default function DeliveryLabelPopup({ order, store, open = false, autoRunWhenHidden = false, prepared = null, onClose, onQueued, onStateChange }) {
+export default function DeliveryLabelPopup({ order, store, open = false, autoRunWhenHidden = false, prepared = null, combinedInfo = null, onClose, onQueued, onStateChange }) {
   const orderNum = String(order?.number || "").replace(/^#/, "").trim();
   const orderName = `#${orderNum}`;
   const shouldRunLiveFlow = open || autoRunWhenHidden;
   const warmOnly = !shouldRunLiveFlow;
+
+  const initialLinkedOrders = useMemo(() => {
+    const raw = Array.isArray(prepared?.linkedOrders) && prepared.linkedOrders.length
+      ? prepared.linkedOrders
+      : (Array.isArray(combinedInfo?.linkedOrders) ? combinedInfo.linkedOrders : []);
+    return extractLinkedOrdersFromEnvoyItem(null, raw);
+  }, []);
 
   const [phase, setPhase] = useState("init");
   const [busy, setBusy] = useState(false);
@@ -309,6 +328,28 @@ export default function DeliveryLabelPopup({ order, store, open = false, autoRun
   const [queueRow, setQueueRow] = useState(null);
   const [showEdit, setShowEdit] = useState(false);
   const [printStatus, setPrintStatus] = useState(null);
+  const [linkedOrders, setLinkedOrders] = useState(initialLinkedOrders);
+  const [combinedCashInput, setCombinedCashInput] = useState(() => {
+    const explicit = toAmountNumber(
+      combinedInfo?.combinedCashAmount ?? prepared?.cashAmount
+    );
+    if (explicit !== null) return formatMoney(explicit);
+    if (initialLinkedOrders.length > 0) {
+      return formatMoney(calculateCombinedCashAmount(order, initialLinkedOrders));
+    }
+    return "";
+  });
+  const [priceConfirmed, setPriceConfirmed] = useState(false);
+  const [confirmedPrice, setConfirmedPrice] = useState(null);
+  const [priceSaving, setPriceSaving] = useState(false);
+  const [priceError, setPriceError] = useState("");
+  const priceTouchedRef = useRef(false);
+  const [showLateLink, setShowLateLink] = useState(false);
+  const [lateLinkQuery, setLateLinkQuery] = useState("");
+  const [lateLinkLoading, setLateLinkLoading] = useState(false);
+  const [lateLinkError, setLateLinkError] = useState("");
+  const [lateLinkCandidate, setLateLinkCandidate] = useState(null);
+  const [lateLinkFulfill, setLateLinkFulfill] = useState(true);
   const logEndRef = useRef(null);
   const initRan = useRef(false);
   const printButtonRef = useRef(null);
@@ -349,6 +390,18 @@ export default function DeliveryLabelPopup({ order, store, open = false, autoRun
         const env = await dlvApi(`admin/envoy-notes/${encodeURIComponent(code)}`);
         const items = Array.isArray(env?.items) ? env.items : [];
         const item = items.find(x => Number(x?.orderId || x?.order_id) === oid) || null;
+        if (item) {
+          const itemLinks = extractLinkedOrdersFromEnvoyItem(item);
+          if (itemLinks.length > 0) {
+            setLinkedOrders(itemLinks);
+            if (!priceTouchedRef.current) {
+              const serverPrice = toAmountNumber(item?.price);
+              if (serverPrice !== null) {
+                setCombinedCashInput((prev) => prev === "" ? formatMoney(serverPrice) : prev);
+              }
+            }
+          }
+        }
         const sentMessage = String(item?.sentMsg || "").trim();
         if (item && envoyNeedsNoPartnerSend(env)) {
           // Only the agent can confirm a no-API envoy, so a refresh that lands
@@ -605,8 +658,18 @@ export default function DeliveryLabelPopup({ order, store, open = false, autoRun
     });
     const rows = asArray(res?.rows);
     const wantedOrder = normalizeLookupValue(query);
-    const matched = rows.find(row => normalizeLookupValue(row?.orderName) === wantedOrder) || null;
+    const matched = rows.find((row) => (
+      normalizeLookupValue(row?.orderName) === wantedOrder ||
+      asArray(row?.linkedOrderNames).some((name) => normalizeLookupValue(name) === wantedOrder)
+    )) || null;
     if (!matched?.id) return null;
+    const matchedLinks = extractLinkedOrdersFromEnvoyItem(matched);
+    if (matchedLinks.length > 0) {
+      setLinkedOrders(matchedLinks);
+      if (!priceTouchedRef.current && toAmountNumber(matched?.cashAmount) !== null) {
+        setCombinedCashInput((prev) => prev === "" ? formatMoney(matched.cashAmount) : prev);
+      }
+    }
     return {
       deliveryOrderId: Number(matched.id),
       envoyCode: String(matched.envoyCode || "").trim() || null,
@@ -702,8 +765,8 @@ export default function DeliveryLabelPopup({ order, store, open = false, autoRun
 
   function assertEnvoyItemMatchesOrder(item) {
     if (!item) throw new Error("Order is not attached to the selected envoy note.");
-    const itemOrderName = normalizeLookupValue(item?.orderName || item?.order_name || "");
-    if (itemOrderName && itemOrderName !== orderNum) {
+    if (!envoyItemMatchesOrderOrLinked(item, orderNum)) {
+      const itemOrderName = normalizeLookupValue(item?.orderName || item?.order_name || "");
       throw new Error(`Envoy item mismatch: expected #${orderNum}, found #${itemOrderName}.`);
     }
   }
@@ -1111,9 +1174,164 @@ export default function DeliveryLabelPopup({ order, store, open = false, autoRun
     }
   }
 
+  const displayOrderName = useMemo(
+    () => formatCombinedDisplayName(orderNum, linkedOrders) || orderName,
+    [orderNum, orderName, linkedOrders],
+  );
+  const suggestedCombinedCash = useMemo(() => {
+    if (linkedOrders.length === 0) return toAmountNumber(order?.total_price);
+    return calculateCombinedCashAmount(order, linkedOrders);
+  }, [order, linkedOrders]);
+
+  const handleCombinedCashInputChange = useCallback((rawValue) => {
+    priceTouchedRef.current = true;
+    const text = String(rawValue ?? "");
+    setCombinedCashInput(text);
+    setPriceError("");
+    const parsed = toAmountNumber(text);
+    if (confirmedPrice !== null && (parsed === null || roundMoney(parsed) !== roundMoney(confirmedPrice))) {
+      setPriceConfirmed(false);
+    }
+  }, [confirmedPrice]);
+
+  const handleConfirmCombinedPrice = useCallback(async (overrideValue) => {
+    if (!deliveryOrderId) {
+      setPriceError("Wait until the delivery order is created before confirming price.");
+      return false;
+    }
+    const raw = overrideValue !== undefined ? overrideValue : combinedCashInput;
+    const parsed = toAmountNumber(raw);
+    if (parsed === null || parsed < 0) {
+      setPriceError("Enter a valid combined COD amount (0 or greater).");
+      return false;
+    }
+    const normalized = roundMoney(parsed);
+    setPriceSaving(true);
+    setPriceError("");
+    try {
+      await dlvApi(`ext/admin/orders/${deliveryOrderId}/price`, {
+        method: "PUT",
+        body: {
+          cash_amount: normalized,
+          reason: `Combined cross-store COD confirmed (${displayOrderName})`,
+          source: "shopify_collector",
+        },
+      });
+      setField("cashAmount", normalized);
+      setCombinedCashInput(formatMoney(normalized));
+      setConfirmedPrice(normalized);
+      setPriceConfirmed(true);
+      addLog(`Combined COD price confirmed: ${formatMoney(normalized)} DH`);
+      return true;
+    } catch (e) {
+      const msg = e?.message || "Failed to update combined COD price";
+      setPriceError(msg);
+      return false;
+    } finally {
+      setPriceSaving(false);
+    }
+  }, [deliveryOrderId, combinedCashInput, displayOrderName, setField, addLog]);
+
+  const handleSearchLateLink = useCallback(async () => {
+    const num = String(lateLinkQuery || "").trim().replace(/^#/, "");
+    if (!num) return;
+    setLateLinkLoading(true);
+    setLateLinkError("");
+    setLateLinkCandidate(null);
+    try {
+      const params = new URLSearchParams({
+        limit: "1",
+        search: num,
+        store: "irranova",
+        include_wrong_item_status: "false",
+        include_purchase_orders: "false",
+      }).toString();
+      const res = await authFetch(`/api/orders?${params}`, { headers: authHeaders() });
+      if (!res.ok) throw new Error(`Failed to search Irranova (${res.status})`);
+      const js = await res.json();
+      const found = Array.isArray(js?.orders) && js.orders.length ? js.orders[0] : null;
+      if (!found) {
+        setLateLinkError(`Irranova order #${num} not found.`);
+      } else {
+        setLateLinkCandidate(found);
+      }
+    } catch (e) {
+      setLateLinkError(e?.message || "Search failed");
+    } finally {
+      setLateLinkLoading(false);
+    }
+  }, [lateLinkQuery]);
+
+  const handleAttachLateLink = useCallback(async () => {
+    if (!lateLinkCandidate?.id || !lateLinkCandidate?.number) return;
+    setLateLinkLoading(true);
+    setLateLinkError("");
+    try {
+      const nextList = [
+        ...linkedOrders,
+        {
+          orderName: `#${String(lateLinkCandidate.number).replace(/^#/, "")}`,
+          store: "irranova",
+          cashAmount: toAmountNumber(lateLinkCandidate.total_price),
+        },
+      ];
+      const nextCombined = calculateCombinedCashAmount(order, nextList);
+      const res = await authFetch("/api/delivery-cross-store/link", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          primary_store: "irrakids",
+          primary_order_number: orderNum,
+          delivery_order_id: deliveryOrderId || null,
+          fulfill_linked: lateLinkFulfill,
+          combined_cash_amount: nextCombined,
+          linked_orders: [
+            {
+              order_gid: String(lateLinkCandidate.id),
+              order_number: String(lateLinkCandidate.number).replace(/^#/, ""),
+              store: "irranova",
+              cash_amount: toAmountNumber(lateLinkCandidate.total_price),
+              description: summarizeOrderItemsDescription(lateLinkCandidate) || null,
+            },
+          ],
+        }),
+      });
+      const js = await res.json().catch(() => ({}));
+      if (!res.ok || js?.ok === false) {
+        throw new Error(js?.detail || js?.errors?.[0]?.message || `Could not link order (${res.status})`);
+      }
+      const returnedLinks = extractLinkedOrdersFromEnvoyItem(js?.link, nextList);
+      setLinkedOrders(returnedLinks);
+      const updatedCash = toAmountNumber(js?.link?.cashAmount) ?? nextCombined;
+      priceTouchedRef.current = false;
+      setCombinedCashInput(formatMoney(updatedCash));
+      setField("cashAmount", updatedCash);
+      setPriceConfirmed(false);
+      setConfirmedPrice(null);
+      setLateLinkCandidate(null);
+      setLateLinkQuery("");
+      setShowLateLink(false);
+      addLog(`Linked Irranova #${String(lateLinkCandidate.number).replace(/^#/, "")}. Confirm combined COD price before sending.`);
+    } catch (e) {
+      setLateLinkError(e?.message || "Failed to link Irranova order");
+    } finally {
+      setLateLinkLoading(false);
+    }
+  }, [lateLinkCandidate, linkedOrders, order, orderNum, deliveryOrderId, lateLinkFulfill, setField, addLog]);
+
   async function handleSend() {
     if (!deliveryOrderId) {
       setError("Create the delivery order before sending to partner.");
+      return;
+    }
+    if (!canDispatchWithPriceCheck({
+      linkedOrders,
+      partnerSendOk: partnerSendState.ok,
+      priceConfirmed,
+      confirmedPrice,
+      draftPrice: combinedCashInput,
+    })) {
+      setError("Confirm the combined COD price before sending this cross-store order to the delivery partner.");
       return;
     }
     setBusy(true);
@@ -1176,6 +1394,9 @@ export default function DeliveryLabelPopup({ order, store, open = false, autoRun
         return;
       }
 
+      const effectivePrice = (priceConfirmed && confirmedPrice !== null)
+        ? Number(confirmedPrice)
+        : Number(item?.price || editFields.cashAmount || order?.total_price || 0);
       const payload = {
         order_name: editFields.orderName || orderName,
         code: (item?.code || "").trim() || orderNum,
@@ -1184,7 +1405,7 @@ export default function DeliveryLabelPopup({ order, store, open = false, autoRun
         partner_id: envDet?.partnerId || undefined,
         city: cityName || editFields.city || order?.shipping_city || "",
         address: (editFields.address || order?.shipping_address1 || cityName || "").trim(),
-        price: Number(item?.price || editFields.cashAmount || order?.total_price || 0),
+        price: effectivePrice,
         product: (item?.product || editFields.description || `Order ${orderName}`).trim(),
         qty: Number(item?.qty || 1),
         note: (item?.note || editFields.notes || "").trim() || "no",
@@ -1390,16 +1611,25 @@ export default function DeliveryLabelPopup({ order, store, open = false, autoRun
     || queueState.statusKey === "information_error"
     || (queueState.statusKey === "ready_to_print" && Boolean(partnerSendState.noPartnerApi));
 
+  const requiresPriceConfirmation = isCombinedPriceConfirmationRequired(linkedOrders, partnerSendState.ok);
+  const priceCheckSatisfied = canDispatchWithPriceCheck({
+    linkedOrders,
+    partnerSendOk: partnerSendState.ok,
+    priceConfirmed,
+    confirmedPrice,
+    draftPrice: combinedCashInput,
+  });
+
   // Use a ref to track the last emitted key values and avoid infinite loops
   const lastEmitRef = useRef("");
   useEffect(() => {
     if (typeof onStateChange !== "function") return;
     // Build a lightweight fingerprint of the values that matter for the parent
     const fingerprint = [
-      order?.id, orderNum, queueState.statusKey, deliveryOrderId, envoyCode,
+      order?.id, orderNum, displayOrderName, linkedOrders.length, queueState.statusKey, deliveryOrderId, envoyCode,
       selectedCompany?.name, selectedCompanyOrderTag, error, phase, busy,
       companyId, cityName, partnerSendState?.ok, partnerSendState?.message, printStatus,
-      sendActionLabel,
+      sendActionLabel, combinedCashInput, priceConfirmed, confirmedPrice, priceSaving, priceError,
     ].join("|");
     if (fingerprint === lastEmitRef.current) return;
     lastEmitRef.current = fingerprint;
@@ -1409,6 +1639,17 @@ export default function DeliveryLabelPopup({ order, store, open = false, autoRun
     onStateChange({
       orderId: String(order?.id || ""),
       orderNumber: orderNum,
+      displayOrderName,
+      linkedOrders,
+      primaryCashAmount: toAmountNumber(order?.total_price),
+      suggestedCombinedCash,
+      combinedCashInput,
+      priceConfirmed,
+      confirmedPrice,
+      priceSaving,
+      priceError,
+      requiresPriceConfirmation,
+      priceCheckSatisfied,
       statusKey: queueState.statusKey,
       statusLabel: queueState.statusLabel,
       deliveryOrderId: deliveryOrderId ? String(deliveryOrderId) : "",
@@ -1431,13 +1672,15 @@ export default function DeliveryLabelPopup({ order, store, open = false, autoRun
         setCompanyId,
         setCityName,
         setEditCity: (v) => { setField("city", v); setCityName(v); },
+        setCombinedCashInput: handleCombinedCashInputChange,
+        handleConfirmCombinedPrice,
         handleSend,
         handlePrint: () => handlePrint(),
         handleFixAndCreate,
         handleRetry,
       },
     });
-  }, [onStateChange, order?.id, orderNum, queueState, deliveryOrderId, envoyCode, selectedCompany?.name, orderTagMatch?.company?.name, selectedCompanyOrderTag, error, phase, busy, needsControlPayload, companies, companyId, cityName, filteredCities, allCityOptions, cities, partnerSendState, printStatus, sendActionLabel]);
+  }, [onStateChange, order?.id, orderNum, displayOrderName, linkedOrders, suggestedCombinedCash, combinedCashInput, priceConfirmed, confirmedPrice, priceSaving, priceError, requiresPriceConfirmation, priceCheckSatisfied, queueState, deliveryOrderId, envoyCode, selectedCompany?.name, orderTagMatch?.company?.name, selectedCompanyOrderTag, error, phase, busy, needsControlPayload, companies, companyId, cityName, filteredCities, allCityOptions, cities, partnerSendState, printStatus, sendActionLabel, handleCombinedCashInputChange, handleConfirmCombinedPrice]);
   const companyStepDone = partnerSendState.ok === true;
   const companyStepActive = phase === "company_select" || ((phase === "ready_print" || phase === "done") && !companyStepDone);
   const companyStepCls = companyStepDone
@@ -1455,7 +1698,9 @@ export default function DeliveryLabelPopup({ order, store, open = false, autoRun
     : partnerSendState.ok === false
       ? (partnerSendState.message || "Last send failed")
       : (envoyCode ? "Not sent to partner yet" : "Create or assign an envoy note first");
-  const canSendToPartner = Boolean(deliveryOrderId && envoyCode && companyId && String(cityName || editFields.city || "").trim()) && partnerSendState.ok !== true;
+  const canSendToPartner = Boolean(deliveryOrderId && envoyCode && companyId && String(cityName || editFields.city || "").trim())
+    && partnerSendState.ok !== true
+    && priceCheckSatisfied;
   const canPrintLabel = Boolean(deliveryOrderId) && (phase === "ready_print" || phase === "done") && Boolean(envoyCode) && Boolean(companyId) && partnerSendState.ok === true;
 
   if (!open) return null;
@@ -1579,7 +1824,14 @@ export default function DeliveryLabelPopup({ order, store, open = false, autoRun
         <div className="px-5 py-4 border-b border-gray-100 flex items-center justify-between flex-shrink-0">
           <div>
             <div className="text-lg font-bold text-gray-900">Delivery Label</div>
-            <div className="text-sm text-gray-500">Order {orderName}</div>
+            <div className="text-sm text-gray-500 flex flex-wrap items-center gap-1.5">
+              <span>Order {displayOrderName}</span>
+              {linkedOrders.length > 0 && (
+                <span className="inline-flex items-center rounded-full bg-purple-100 border border-purple-200 px-2 py-0.5 text-[10px] font-bold text-purple-800">
+                  Combined (1 Irrakids parcel)
+                </span>
+              )}
+            </div>
           </div>
           <button onClick={onClose} className="w-8 h-8 rounded-full bg-gray-100 hover:bg-gray-200 flex items-center justify-center text-gray-500 text-lg">&times;</button>
         </div>
@@ -1625,6 +1877,131 @@ export default function DeliveryLabelPopup({ order, store, open = false, autoRun
 
           {/* Edit Order Info (collapsible) */}
           {(phase === "fix_errors" || phase === "company_select" || phase === "ready_print" || phase === "done") && editSection}
+
+          {/* Cross-store Irranova link & Pre-dispatch Price Correction Step */}
+          {showPartnerSendControls && String(store || "").trim().toLowerCase() === "irrakids" && partnerSendState.ok !== true && (
+            <div className="rounded-xl border border-purple-200 bg-purple-50/70 p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-bold text-purple-900">
+                  Cross-store items (Irrakids + Irranova)
+                </div>
+                <button
+                  type="button"
+                  onClick={() => { setShowLateLink((v) => !v); setLateLinkError(""); }}
+                  className="text-[11px] font-semibold text-purple-700 hover:underline"
+                >
+                  {showLateLink ? "Hide" : "+ Link Irranova order"}
+                </button>
+              </div>
+              {linkedOrders.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {linkedOrders.map((l, idx) => (
+                    <span key={`${l.orderName}-${idx}`} className="inline-flex items-center gap-1 rounded-full bg-white border border-purple-200 px-2 py-0.5 text-[11px] font-semibold text-purple-900">
+                      + {l.orderName} ({l.store || "irranova"}){l.cashAmount != null ? ` · ${formatMoney(l.cashAmount)} DH` : ""}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {showLateLink && (
+                <div className="rounded-lg border border-purple-200 bg-white p-2.5 space-y-2">
+                  <div className="flex gap-2">
+                    <input
+                      value={lateLinkQuery}
+                      onChange={(e) => setLateLinkQuery(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === "Enter") handleSearchLateLink(); }}
+                      placeholder="Irranova order # (e.g. 20002)"
+                      className="flex-1 text-xs border border-gray-300 rounded-lg px-2 py-1.5"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleSearchLateLink}
+                      disabled={lateLinkLoading || !lateLinkQuery.trim()}
+                      className="px-3 py-1.5 rounded-lg bg-purple-600 text-white text-xs font-bold hover:bg-purple-700 disabled:opacity-50"
+                    >
+                      {lateLinkLoading ? "…" : "Find"}
+                    </button>
+                  </div>
+                  {lateLinkError && <div className="text-[11px] text-red-700">{lateLinkError}</div>}
+                  {lateLinkCandidate && (
+                    <div className="rounded-lg border border-purple-100 bg-purple-50 p-2 space-y-2 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-purple-950">Irranova #{String(lateLinkCandidate.number || "").replace(/^#/, "")}</span>
+                        <span className="font-bold text-purple-900">{formatMoney(lateLinkCandidate.total_price)} DH</span>
+                      </div>
+                      <div className="text-[11px] text-gray-700 truncate">
+                        {lateLinkCandidate.customer || "Unknown customer"}{lateLinkCandidate.shipping_city ? ` · ${lateLinkCandidate.shipping_city}` : ""}
+                      </div>
+                      <label className="flex items-center gap-2 text-[11px] text-gray-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={lateLinkFulfill}
+                          onChange={(e) => setLateLinkFulfill(e.target.checked)}
+                          className="rounded accent-purple-600"
+                        />
+                        <span>Also fulfill this Irranova order on Shopify</span>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={handleAttachLateLink}
+                        disabled={lateLinkLoading}
+                        className="w-full px-3 py-1.5 rounded-lg bg-purple-700 text-white text-xs font-bold hover:bg-purple-800 disabled:opacity-50"
+                      >
+                        {lateLinkLoading ? "Linking…" : "Link to this Irrakids parcel"}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+              {requiresPriceConfirmation && (
+                <div className={`rounded-xl border-2 p-3 space-y-2 ${priceCheckSatisfied ? "border-green-300 bg-green-50" : "border-amber-400 bg-amber-50"}`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-gray-900">
+                      Price Correction Step (Required before dispatch)
+                    </span>
+                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${priceCheckSatisfied ? "bg-green-200 text-green-900" : "bg-amber-200 text-amber-900"}`}>
+                      {priceCheckSatisfied ? "✓ Confirmed" : "Confirm COD"}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-gray-700 space-y-0.5">
+                    <div>Irrakids {orderName}: <strong>{formatMoney(order?.total_price)} DH</strong></div>
+                    {linkedOrders.map((l, idx) => (
+                      <div key={`p-${l.orderName}-${idx}`}>
+                        {l.store || "Irranova"} {l.orderName}: <strong>{l.cashAmount != null ? `${formatMoney(l.cashAmount)} DH` : "—"}</strong>
+                      </div>
+                    ))}
+                    {suggestedCombinedCash != null && (
+                      <div className="text-purple-900">Suggested combined total: <strong>{formatMoney(suggestedCombinedCash)} DH</strong></div>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={combinedCashInput}
+                      onChange={(e) => handleCombinedCashInputChange(e.target.value)}
+                      placeholder="Combined COD (DH)"
+                      className="flex-1 text-sm font-bold border border-amber-300 bg-white rounded-lg px-2.5 py-1.5"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleConfirmCombinedPrice()}
+                      disabled={priceSaving || combinedCashInput === ""}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold text-white disabled:opacity-50 ${priceCheckSatisfied ? "bg-green-600 hover:bg-green-700" : "bg-amber-600 hover:bg-amber-700"}`}
+                    >
+                      {priceSaving ? "Saving…" : (priceCheckSatisfied ? "✓ Saved" : "Confirm Price")}
+                    </button>
+                  </div>
+                  {priceError && <div className="text-[11px] text-red-700 font-semibold">{priceError}</div>}
+                  {!priceCheckSatisfied && (
+                    <div className="text-[11px] text-amber-900">
+                      Confirm the final combined COD total so the delivery company and partner dashboard receive the full price of both items.
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Step 2: Company & Send */}
           <div className={`rounded-xl border p-3 transition-all ${companyStepCls}`}>

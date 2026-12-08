@@ -4459,10 +4459,58 @@ class FulfillSelectionGroup(BaseModel):
     fulfillmentOrderId: str
     fulfillmentOrderLineItems: List[FulfillSelectionItem]
 
+class LinkedFulfillOrder(BaseModel):
+    order_gid: str
+    order_number: str
+    store: str = "irranova"
+    lineItemsByFulfillmentOrder: Optional[List[FulfillSelectionGroup]] = None
+    cash_amount: Optional[float] = None
+    description: Optional[str] = None
+
 class FulfillRequest(BaseModel):
     lineItemsByFulfillmentOrder: Optional[List[FulfillSelectionGroup]] = None
     notifyCustomer: Optional[bool] = False
     order_number: Optional[str] = None
+    linked_orders: Optional[List[LinkedFulfillOrder]] = None
+    combined_cash_amount: Optional[float] = None
+
+
+class CrossStoreLinkRequest(BaseModel):
+    primary_store: str = "irrakids"
+    primary_order_number: str = Field(min_length=1, max_length=64)
+    delivery_order_id: Optional[int] = None
+    linked_orders: List[LinkedFulfillOrder] = Field(min_length=1)
+    combined_cash_amount: Optional[float] = None
+    fulfill_linked: bool = True
+    price_reason: Optional[str] = None
+
+
+def _build_delivery_linked_payloads(linked_items: List[LinkedFulfillOrder]) -> List[Dict[str, Any]]:
+    from .delivery_sync import merchant_id_for_store
+
+    out: List[Dict[str, Any]] = []
+    for item in linked_items:
+        l_store = _normalize_store(item.store or "irranova")
+        shop_domain = ""
+        try:
+            domain, _tok, _key = resolve_store_settings(l_store)
+            shop_domain = (domain or "").strip().lower()
+        except Exception:
+            shop_domain = ""
+        num = str(item.order_number or "").strip().lstrip("#")
+        if not num:
+            continue
+        entry: Dict[str, Any] = {
+            "order_number": num,
+            "order_gid": item.order_gid,
+            "store": l_store,
+            "linked_merchant_id": merchant_id_for_store(l_store),
+            "shopify_shop_domain": shop_domain or None,
+            "cash_amount": item.cash_amount,
+            "description": item.description,
+        }
+        out.append(entry)
+    return out
 
 @app.post("/api/orders/{order_gid:path}/fulfill")
 async def fulfill_order(
@@ -4602,6 +4650,46 @@ if HAVE_AUTH_DB:
             response.headers["Server-Timing"] = ", ".join(f"{n};dur={d:.0f}" for n, d in timings)
 
         store_key = _normalize_store(store)
+        linked_inputs = list(getattr(body, "linked_orders", None) or [])
+        combined_cash_amount = getattr(body, "combined_cash_amount", None)
+        primary_order_num = (getattr(body, "order_number", None) or "").strip().lstrip("#") or None
+        delivery_linked_payloads: List[Dict[str, Any]] = []
+        prelink_res: Optional[Dict[str, Any]] = None
+
+        if linked_inputs:
+            if store_key != "irrakids":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Combined cross-store fulfillment must use Irrakids as the primary order.",
+                )
+            if not primary_order_num:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Primary Irrakids order_number is required for combined fulfillment.",
+                )
+            delivery_linked_payloads = _build_delivery_linked_payloads(linked_inputs)
+            if not delivery_linked_payloads:
+                raise HTTPException(status_code=400, detail="No valid linked orders provided.")
+            from .delivery_sync import link_orders_in_delivery
+
+            # Pre-link BEFORE fulfilling the secondary Shopify store so Delivery
+            # immediately suppresses Irranova's webhook instead of creating a
+            # duplicate queue row / second parcel.
+            prelink_res = await link_orders_in_delivery(
+                delivery_url=DELVERY_BACKEND_URL,
+                admin_token=DELVERY_ADMIN_TOKEN,
+                primary_store=store_key,
+                primary_order_number=primary_order_num,
+                linked_orders=delivery_linked_payloads,
+                combined_cash_amount=combined_cash_amount,
+                price_reason="Combined cross-store fulfillment from Order Lookup",
+                client_factory=_shared_delivery_http_client,
+            )
+            _lap("prelink")
+            if not prelink_res.get("ok"):
+                err_msg = prelink_res.get("detail") or prelink_res.get("reason") or "Failed to link orders in Delivery"
+                return {"ok": False, "errors": [{"message": str(err_msg)}], "link_result": prelink_res}
+
         async with _collection_shopify_write(session, store_key, order_gid):
             pending = await session.scalar(tracking.for_order(tracking.pending_wrong_items(), store_key, order_gid))
             result = await fulfill_order(order_gid=order_gid, body=body, store=store_key)
@@ -4615,17 +4703,72 @@ if HAVE_AUTH_DB:
         if pending is not None:
             await _collection_changed("corrected", store_key)
 
+        # Fulfill each linked secondary-store order (e.g. Irranova) on Shopify
+        # WITHOUT pushing it to Delivery intake (the primary Irrakids parcel carries both).
+        linked_results: List[Dict[str, Any]] = []
+        for l_item in linked_inputs:
+            l_store = _normalize_store(l_item.store or "irranova")
+            l_num = str(l_item.order_number or "").strip().lstrip("#")
+            l_req = FulfillRequest(
+                lineItemsByFulfillmentOrder=l_item.lineItemsByFulfillmentOrder,
+                notifyCustomer=bool(getattr(body, "notifyCustomer", False)),
+                order_number=l_num or None,
+            )
+            async with _collection_shopify_write(session, l_store, l_item.order_gid):
+                l_pending = await session.scalar(
+                    tracking.for_order(tracking.pending_wrong_items(), l_store, l_item.order_gid)
+                )
+                l_res = await fulfill_order(order_gid=l_item.order_gid, body=l_req, store=l_store)
+                if l_pending is not None and (l_res or {}).get("ok") and l_res.get("fulfilled") is not False:
+                    await _resolve_wrong_item_as_corrected(session, user, l_store, l_item.order_gid, l_pending)
+            already_fulfilled = bool((l_res or {}).get("fulfilled") is False and (l_res or {}).get("reason") == "no_remaining")
+            l_ok = bool((l_res or {}).get("ok")) and ((l_res or {}).get("fulfilled") is not False or already_fulfilled)
+            if l_pending is not None and l_ok and not already_fulfilled:
+                await _collection_changed("corrected", l_store)
+            linked_results.append({
+                "store": l_store,
+                "order_number": l_num,
+                "order_gid": l_item.order_gid,
+                "ok": l_ok,
+                "already_fulfilled": already_fulfilled,
+                "reason": (l_res or {}).get("reason"),
+                "errors": (l_res or {}).get("errors"),
+            })
+            if l_ok and not already_fulfilled:
+                await _record_user_action(
+                    session,
+                    user_id=user.id,
+                    order_number=l_num or None,
+                    order_gid=None,
+                    store_key=l_store,
+                    action="fulfilled",
+                    metadata={
+                        "source": "order_lookup",
+                        "order_gid": l_item.order_gid,
+                        "combined_primary_store": store_key,
+                        "combined_primary_order": primary_order_num,
+                    },
+                )
+        if linked_inputs:
+            _lap("shopify_linked")
+
         # Record fulfillment per agent.
         # We intentionally store order_gid as None for this action to avoid
         # collision with legacy global unique keys that are not per-user.
+        primary_meta: Dict[str, Any] = {"source": "order_lookup", "order_gid": order_gid}
+        if delivery_linked_payloads:
+            primary_meta["linked_orders"] = [
+                {"store": x["store"], "order_number": x["order_number"]}
+                for x in delivery_linked_payloads
+            ]
         await _record_user_action(
             session,
             user_id=user.id,
-            order_number=(getattr(body, "order_number", None) or "").lstrip("#") or None,
+            order_number=primary_order_num,
             order_gid=None,
             store_key=store_key,
             action="fulfilled",
-            metadata={"source": "order_lookup", "order_gid": order_gid},
+            metadata=primary_meta,
         )
         try:
             await session.commit()
@@ -4642,8 +4785,13 @@ if HAVE_AUTH_DB:
         # Shopify order, so overlapping webhooks remain safe.
         delivery_sync = None
         delivery_label = None
+        final_link_res = prelink_res
         try:
-            from .delivery_sync import prepare_delivery_label, sync_fulfilled_order_to_delivery
+            from .delivery_sync import (
+                link_orders_in_delivery,
+                prepare_delivery_label,
+                sync_fulfilled_order_to_delivery,
+            )
 
             delivery_sync = await sync_fulfilled_order_to_delivery(
                 delivery_url=DELVERY_BACKEND_URL,
@@ -4664,6 +4812,24 @@ if HAVE_AUTH_DB:
                     client_factory=_shared_delivery_http_client,
                 )
                 _lap("label")
+                if delivery_linked_payloads and (delivery_label or {}).get("deliveryOrderId"):
+                    final_link_res = await link_orders_in_delivery(
+                        delivery_url=DELVERY_BACKEND_URL,
+                        admin_token=DELVERY_ADMIN_TOKEN,
+                        primary_store=store_key,
+                        primary_order_number=primary_order_num or "",
+                        delivery_order_id=int(delivery_label["deliveryOrderId"]),
+                        linked_orders=delivery_linked_payloads,
+                        combined_cash_amount=combined_cash_amount,
+                        price_reason="Combined cross-store fulfillment from Order Lookup",
+                        client_factory=_shared_delivery_http_client,
+                    )
+                    if final_link_res.get("ok"):
+                        delivery_label["displayOrderName"] = final_link_res.get("displayOrderName")
+                        delivery_label["linkedOrders"] = final_link_res.get("linkedOrders")
+                        delivery_label["linkedOrderNames"] = final_link_res.get("linkedOrderNames")
+                        delivery_label["cashAmount"] = final_link_res.get("cashAmount")
+                    _lap("link_attach")
         except Exception as exc:
             logger.warning(
                 "Immediate Delivery intake failed after Shopify fulfillment",
@@ -4677,7 +4843,7 @@ if HAVE_AUTH_DB:
                 await _record_user_action(
                     session,
                     user_id=user.id,
-                    order_number=(getattr(body, "order_number", None) or "").lstrip("#") or None,
+                    order_number=primary_order_num,
                     order_gid=None,
                     store_key=store_key,
                     action="delivery_intake_failed",
@@ -4691,21 +4857,127 @@ if HAVE_AUTH_DB:
                     pass
                 logger.exception("Failed to record Delivery intake failure")
         print(
-            "[FULFILL] timings order=%s store=%s %s delivery_ok=%s label=%s"
+            "[FULFILL] timings order=%s store=%s %s delivery_ok=%s label=%s linked=%d"
             % (
-                (getattr(body, "order_number", None) or "").lstrip("#") or "-",
+                primary_order_num or "-",
                 store_key,
                 " ".join(f"{n}={d:.0f}ms" for n, d in timings),
                 bool((delivery_sync or {}).get("ok")),
                 "ok" if (delivery_label or {}).get("ok") else ((delivery_label or {}).get("reason") or "skipped"),
+                len(delivery_linked_payloads),
             )
         )
 
-        return {
+        payload_out: Dict[str, Any] = {
             "ok": True,
             "result": (result or {}).get("result"),
             "delivery_sync": delivery_sync,
             "delivery_label": delivery_label,
+        }
+        if linked_inputs:
+            payload_out["linked_results"] = linked_results
+            payload_out["link_result"] = final_link_res
+        return payload_out
+
+
+    @app.post("/api/delivery-cross-store/link")
+    async def delivery_cross_store_link(
+        body: CrossStoreLinkRequest,
+        user: User = Depends(get_current_user),  # type: ignore
+        session: AsyncSession = Depends(get_session),  # type: ignore
+    ):
+        """Link secondary store order(s) onto a primary Irrakids order (and optionally fulfill them)."""
+        primary_store = _normalize_store(body.primary_store or "irrakids")
+        if primary_store != "irrakids":
+            raise HTTPException(
+                status_code=400,
+                detail="Combined cross-store fulfillment must use Irrakids as the primary order.",
+            )
+        primary_num = str(body.primary_order_number or "").strip().lstrip("#")
+        if not primary_num:
+            raise HTTPException(status_code=400, detail="primary_order_number is required")
+
+        delivery_linked_payloads = _build_delivery_linked_payloads(body.linked_orders)
+        if not delivery_linked_payloads:
+            raise HTTPException(status_code=400, detail="No valid linked orders provided.")
+
+        from .delivery_sync import link_orders_in_delivery
+
+        link_res = await link_orders_in_delivery(
+            delivery_url=DELVERY_BACKEND_URL,
+            admin_token=DELVERY_ADMIN_TOKEN,
+            primary_store=primary_store,
+            primary_order_number=primary_num,
+            delivery_order_id=body.delivery_order_id,
+            linked_orders=delivery_linked_payloads,
+            combined_cash_amount=body.combined_cash_amount,
+            price_reason=body.price_reason or "Combined cross-store link from Order Lookup",
+            client_factory=_shared_delivery_http_client,
+        )
+        if not link_res.get("ok"):
+            status_code = int(link_res.get("status") or 502)
+            raise HTTPException(
+                status_code=status_code if 400 <= status_code < 600 else 502,
+                detail=str(link_res.get("detail") or link_res.get("reason") or "Failed to link orders in Delivery"),
+            )
+
+        linked_results: List[Dict[str, Any]] = []
+        if body.fulfill_linked:
+            for l_item in body.linked_orders:
+                l_store = _normalize_store(l_item.store or "irranova")
+                l_num = str(l_item.order_number or "").strip().lstrip("#")
+                l_req = FulfillRequest(
+                    lineItemsByFulfillmentOrder=l_item.lineItemsByFulfillmentOrder,
+                    notifyCustomer=False,
+                    order_number=l_num or None,
+                )
+                async with _collection_shopify_write(session, l_store, l_item.order_gid):
+                    l_pending = await session.scalar(
+                        tracking.for_order(tracking.pending_wrong_items(), l_store, l_item.order_gid)
+                    )
+                    l_res = await fulfill_order(order_gid=l_item.order_gid, body=l_req, store=l_store)
+                    if l_pending is not None and (l_res or {}).get("ok") and l_res.get("fulfilled") is not False:
+                        await _resolve_wrong_item_as_corrected(session, user, l_store, l_item.order_gid, l_pending)
+                already_fulfilled = bool((l_res or {}).get("fulfilled") is False and (l_res or {}).get("reason") == "no_remaining")
+                l_ok = bool((l_res or {}).get("ok")) and ((l_res or {}).get("fulfilled") is not False or already_fulfilled)
+                if l_pending is not None and l_ok and not already_fulfilled:
+                    await _collection_changed("corrected", l_store)
+                linked_results.append({
+                    "store": l_store,
+                    "order_number": l_num,
+                    "order_gid": l_item.order_gid,
+                    "ok": l_ok,
+                    "already_fulfilled": already_fulfilled,
+                    "reason": (l_res or {}).get("reason"),
+                    "errors": (l_res or {}).get("errors"),
+                })
+                if l_ok and not already_fulfilled:
+                    await _record_user_action(
+                        session,
+                        user_id=user.id,
+                        order_number=l_num or None,
+                        order_gid=None,
+                        store_key=l_store,
+                        action="fulfilled",
+                        metadata={
+                            "source": "order_lookup",
+                            "order_gid": l_item.order_gid,
+                            "combined_primary_store": primary_store,
+                            "combined_primary_order": primary_num,
+                        },
+                    )
+            try:
+                await session.commit()
+            except Exception:
+                try:
+                    await session.rollback()
+                except Exception:
+                    pass
+
+        return {
+            "ok": True,
+            "link": link_res,
+            "linked_results": linked_results,
         }
 
 @app.get("/api/orders/{order_gid:path}/fulfillment-orders")

@@ -9,6 +9,15 @@ import VariantStockRow from "../components/VariantStockRow.jsx";
 import { unsentAgeLabel, unsentReasonLabel } from "../lib/unsentDelivery";
 import { applyPurchaseOrderBadges, badgeVariantInputs, createPurchaseOrderWatcher } from "../lib/purchaseOrderBadges";
 import { createPrintRequestId, enqueueDeliveryLabel } from "../lib/printSubmission.js";
+import {
+  buildLinkedFulfillPayload,
+  calculateCombinedCashAmount,
+  detectCombinedOrderWarnings,
+  formatCombinedDisplayName,
+  formatMoney,
+  normalizeOrderNum,
+  toAmountNumber,
+} from "../lib/crossStoreCombine";
 
 const loadDeliveryLabelPopup = () => import("../components/DeliveryLabelPopup");
 const DeliveryLabelPopup = lazy(loadDeliveryLabelPopup);
@@ -117,12 +126,15 @@ const API = {
     });
     if (!res.ok) throw new Error("Failed to update note");
   },
-  async fulfill(orderId, store, orderNumber){
+  async fulfill(orderId, store, orderNumber, extraBody = {}){
     const qs = store ? `?store=${encodeURIComponent(store)}` : "";
     const res = await authFetch(`/api/orders/${encodeURIComponent(orderId)}/fulfill-tracked${qs}`, {
       method: "POST",
       headers: authHeaders({"Content-Type":"application/json"}),
-      body: JSON.stringify({ order_number: String(orderNumber || "").replace(/^#/, "") || null }),
+      body: JSON.stringify({
+        order_number: String(orderNumber || "").replace(/^#/, "") || null,
+        ...extraBody,
+      }),
     });
     if (!res.ok) {
       const error = await res.json().catch(() => ({}));
@@ -130,12 +142,16 @@ const API = {
     }
     return res.json();
   },
-  async fulfillWithSelection(orderId, store, lineItemsByFulfillmentOrder, orderNumber){
+  async fulfillWithSelection(orderId, store, lineItemsByFulfillmentOrder, orderNumber, extraBody = {}){
     const qs = store ? `?store=${encodeURIComponent(store)}` : "";
     const res = await authFetch(`/api/orders/${encodeURIComponent(orderId)}/fulfill-tracked${qs}`, {
       method: "POST",
       headers: authHeaders({"Content-Type":"application/json"}),
-      body: JSON.stringify({ lineItemsByFulfillmentOrder, order_number: String(orderNumber || "").replace(/^#/, "") || null }),
+      body: JSON.stringify({
+        lineItemsByFulfillmentOrder,
+        order_number: String(orderNumber || "").replace(/^#/, "") || null,
+        ...extraBody,
+      }),
     });
     if (!res.ok) {
       const error = await res.json().catch(() => ({}));
@@ -432,6 +448,13 @@ export default function OrderLookup({ showPages = false, active = true }){
 
   const [fulfillConfirm, setFulfillConfirm] = useState(false);
   const [showDeliveryPopup, setShowDeliveryPopup] = useState(false);
+  const [hasOtherStoreItems, setHasOtherStoreItems] = useState(false);
+  const [linkedStoreQuery, setLinkedStoreQuery] = useState("");
+  const [linkedStoreLoading, setLinkedStoreLoading] = useState(false);
+  const [linkedStoreError, setLinkedStoreError] = useState("");
+  const [linkedStoreEntries, setLinkedStoreEntries] = useState([]);
+  const [combinedCashDraft, setCombinedCashDraft] = useState("");
+  const combinedCashTouchedRef = useRef(false);
   const [printQueueStorageKey] = useState(() => {
     const userId = loadAuth()?.user?.id;
     return userId ? `collector-delivery-prints:${userId}` : null;
@@ -633,6 +656,13 @@ export default function OrderLookup({ showPages = false, active = true }){
     setBadgeSubStep(0);
     setCompanyConfirm(null);
     setFulfillConfirm(false);
+    setHasOtherStoreItems(false);
+    setLinkedStoreQuery("");
+    setLinkedStoreLoading(false);
+    setLinkedStoreError("");
+    setLinkedStoreEntries([]);
+    setCombinedCashDraft("");
+    combinedCashTouchedRef.current = false;
     if (location.pathname === "/order-lookup") try {
       const params = new URLSearchParams(location.search);
       params.delete("q");
@@ -713,6 +743,17 @@ export default function OrderLookup({ showPages = false, active = true }){
             globalCities: nextState?.globalCities || item.globalCities || [],
             partnerSendState: nextState?.partnerSendState || item.partnerSendState || {},
             sendActionLabel: nextState?.sendActionLabel || item.sendActionLabel || "",
+            displayOrderName: nextState?.displayOrderName || item.displayOrderName || "",
+            linkedOrders: Array.isArray(nextState?.linkedOrders) ? nextState.linkedOrders : (item.linkedOrders || []),
+            primaryCashAmount: nextState?.primaryCashAmount ?? item.primaryCashAmount ?? null,
+            suggestedCombinedCash: nextState?.suggestedCombinedCash ?? item.suggestedCombinedCash ?? null,
+            combinedCashInput: nextState?.combinedCashInput !== undefined ? nextState.combinedCashInput : (item.combinedCashInput ?? ""),
+            priceConfirmed: typeof nextState?.priceConfirmed === "boolean" ? nextState.priceConfirmed : !!item.priceConfirmed,
+            confirmedPrice: nextState?.confirmedPrice ?? item.confirmedPrice ?? null,
+            priceSaving: typeof nextState?.priceSaving === "boolean" ? nextState.priceSaving : !!item.priceSaving,
+            priceError: nextState?.priceError !== undefined ? nextState.priceError : (item.priceError || ""),
+            requiresPriceConfirmation: typeof nextState?.requiresPriceConfirmation === "boolean" ? nextState.requiresPriceConfirmation : !!item.requiresPriceConfirmation,
+            priceCheckSatisfied: typeof nextState?.priceCheckSatisfied === "boolean" ? nextState.priceCheckSatisfied : (item.priceCheckSatisfied !== false),
             actions: nextState?.actions || item.actions || null,
           }
         : item
@@ -788,18 +829,29 @@ export default function OrderLookup({ showPages = false, active = true }){
       actions: null,
     });
     try {
+      const extraBody = {};
+      if (Array.isArray(job.linkedOrders) && job.linkedOrders.length > 0) {
+        extraBody.linked_orders = job.linkedOrders;
+        if (job.combinedCashAmount !== null && job.combinedCashAmount !== undefined) {
+          extraBody.combined_cash_amount = job.combinedCashAmount;
+        }
+      }
       const res = job.groups
-        ? await API.fulfillWithSelection(job.orderId, job.store, job.groups, job.orderNumber)
-        : await API.fulfill(job.orderId, job.store, job.orderNumber);
+        ? await API.fulfillWithSelection(job.orderId, job.store, job.groups, job.orderNumber, extraBody)
+        : await API.fulfill(job.orderId, job.store, job.orderNumber, extraBody);
       if (res && res.fulfilled === false) throw new Error(fulfillNotCompletedMessage(res.reason));
       if (!res || res.ok === false) {
         throw new Error(`Fulfillment failed: ${(res?.errors?.[0]?.message) || "Unknown error"}`);
       }
+      const failedLinked = (Array.isArray(res?.linked_results) ? res.linked_results : []).filter((lr) => lr && lr.ok === false);
+      const linkedWarning = failedLinked.length
+        ? `Linked order issue: ${failedLinked.map((lr) => `#${lr.order_number} (${lr.errors?.[0]?.message || lr.reason || "failed"})`).join(", ")}`
+        : "";
       updateLabelQueueItem(queueId, {
         fulfillState: "done",
         statusKey: "preparing",
         statusLabel: "Preparing",
-        error: "",
+        error: linkedWarning,
         actions: null,
         prepared: res?.delivery_label || null,
       });
@@ -855,6 +907,13 @@ export default function OrderLookup({ showPages = false, active = true }){
     setTagSuggestions([]);
     setGuideActive(false);
     setActiveGuideSection(null);
+    setHasOtherStoreItems(false);
+    setLinkedStoreQuery("");
+    setLinkedStoreLoading(false);
+    setLinkedStoreError("");
+    setLinkedStoreEntries([]);
+    setCombinedCashDraft("");
+    combinedCashTouchedRef.current = false;
     try {
       const found = await API.searchOneByNumber(n, store);
       if (searchTokenRef.current !== token) return;
@@ -1414,6 +1473,304 @@ export default function OrderLookup({ showPages = false, active = true }){
     }
   }
 
+  const isPrimaryIrrakids = String(store || "").trim().toLowerCase() === "irrakids";
+  const activeLinkedEntries = useMemo(
+    () => (isPrimaryIrrakids && hasOtherStoreItems ? linkedStoreEntries : []),
+    [isPrimaryIrrakids, hasOtherStoreItems, linkedStoreEntries],
+  );
+  const combinedCashSuggested = useMemo(() => {
+    if (!order || activeLinkedEntries.length === 0) return toAmountNumber(order?.total_price);
+    return calculateCombinedCashAmount(order, activeLinkedEntries);
+  }, [order, activeLinkedEntries]);
+
+  useEffect(() => {
+    if (!order || activeLinkedEntries.length === 0) {
+      combinedCashTouchedRef.current = false;
+      setCombinedCashDraft("");
+      return;
+    }
+    if (!combinedCashTouchedRef.current && combinedCashSuggested !== null) {
+      setCombinedCashDraft(formatMoney(combinedCashSuggested));
+    }
+  }, [order, activeLinkedEntries, combinedCashSuggested]);
+
+  const effectiveCombinedCash = useMemo(() => {
+    const draft = toAmountNumber(combinedCashDraft);
+    if (draft !== null && draft >= 0) return draft;
+    return combinedCashSuggested;
+  }, [combinedCashDraft, combinedCashSuggested]);
+
+  async function addLinkedIrranovaOrder() {
+    const num = normalizeOrderNum(linkedStoreQuery);
+    if (!num || !order) return;
+    if (linkedStoreEntries.some((entry) => normalizeOrderNum(entry.order?.number) === num)) {
+      setLinkedStoreError(`Irranova #${num} is already added.`);
+      return;
+    }
+    setLinkedStoreLoading(true);
+    setLinkedStoreError("");
+    try {
+      const found = await API.searchOneByNumber(num, "irranova");
+      if (!found) {
+        setLinkedStoreError(`Irranova order #${num} not found.`);
+        return;
+      }
+      let linkedFo = createEmptyFoData();
+      try {
+        const fo = await API.getFulfillmentOrders(found.id, "irranova");
+        const byVar = {};
+        const sel = new Set();
+        (fo.fulfillmentOrders || []).forEach((g) => {
+          (g.lineItems || []).forEach((li) => {
+            const vid = (li.variantId || "").trim();
+            if (vid) {
+              byVar[vid] = byVar[vid] || [];
+              byVar[vid].push({
+                foId: g.id,
+                id: li.id,
+                remainingQuantity: li.remainingQuantity,
+                sku: li.sku,
+                title: li.title,
+              });
+              if (li.remainingQuantity > 0) sel.add(li.id);
+            }
+          });
+        });
+        linkedFo = { orders: fo.fulfillmentOrders || [], mapByVariant: byVar, selectedLineItemIds: sel };
+      } catch {
+        linkedFo = createEmptyFoData();
+      }
+      const warnings = detectCombinedOrderWarnings(order, found);
+      combinedCashTouchedRef.current = false;
+      setLinkedStoreEntries((prev) => [
+        ...prev,
+        { store: "irranova", order: found, foData: linkedFo, warnings },
+      ]);
+      setLinkedStoreQuery("");
+    } catch (e) {
+      setLinkedStoreError(e?.message || "Failed to look up Irranova order.");
+    } finally {
+      setLinkedStoreLoading(false);
+    }
+  }
+
+  function removeLinkedIrranovaOrder(orderId) {
+    combinedCashTouchedRef.current = false;
+    setLinkedStoreEntries((prev) => prev.filter((entry) => entry.order?.id !== orderId));
+  }
+
+  function toggleLinkedLineItem(linkedOrderId, lineItemId, checked) {
+    setLinkedStoreEntries((prev) => prev.map((entry) => {
+      if (entry.order?.id !== linkedOrderId) return entry;
+      const nextSel = new Set(entry.foData?.selectedLineItemIds || []);
+      if (checked) nextSel.add(lineItemId);
+      else nextSel.delete(lineItemId);
+      return { ...entry, foData: { ...entry.foData, selectedLineItemIds: nextSel } };
+    }));
+  }
+
+  function renderCrossStoreSection({ compact = false } = {}) {
+    if (!order || isOrderCancelled) return null;
+    if (!isPrimaryIrrakids) {
+      if (String(store || "").trim().toLowerCase() !== "irranova") return null;
+      return (
+        <div className={`${compact ? "" : "px-4 py-3 border-t border-gray-100"}`}>
+          <div className="rounded-xl border border-purple-200 bg-purple-50/70 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-purple-900">
+            <span>
+              Shipping this Irranova item together with an <strong>Irrakids</strong> order? Open the Irrakids order first and check <em>“Also has item(s) from Irranova”</em> so both count as 1 Irrakids parcel.
+            </span>
+            <button
+              type="button"
+              onClick={() => handleStoreChange("irrakids")}
+              className="rounded-lg bg-purple-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-purple-700"
+            >
+              Switch to Irrakids
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div className={`${compact ? "" : "px-4 py-3 border-t border-gray-100"}`}>
+        <div className={`rounded-xl border-2 p-3 transition-all ${hasOtherStoreItems ? "border-purple-300 bg-purple-50/60" : "border-gray-200 bg-gray-50/70"}`}>
+          <label className="flex items-start gap-2.5 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={hasOtherStoreItems}
+              onChange={(e) => {
+                setHasOtherStoreItems(e.target.checked);
+                setLinkedStoreError("");
+              }}
+              className="mt-0.5 h-4 w-4 rounded accent-purple-600"
+            />
+            <div className="min-w-0">
+              <div className="text-sm font-bold text-gray-900">
+                Order also has item(s) from Irranova
+              </div>
+              <div className="text-xs text-gray-600">
+                Fulfill both stores together and ship as <strong>1 Irrakids order</strong> with combined COD price and linked order numbers.
+              </div>
+            </div>
+          </label>
+
+          {hasOtherStoreItems && (
+            <div className="mt-3 space-y-3 border-t border-purple-200 pt-3">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold text-purple-700">#</span>
+                <input
+                  value={linkedStoreQuery}
+                  onChange={(e) => setLinkedStoreQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      addLinkedIrranovaOrder();
+                    }
+                  }}
+                  placeholder="Enter Irranova order # (e.g. 20002)"
+                  className="flex-1 text-sm border border-purple-300 bg-white rounded-lg px-3 py-1.5 outline-none focus:ring-2 focus:ring-purple-300"
+                />
+                <button
+                  type="button"
+                  onClick={addLinkedIrranovaOrder}
+                  disabled={linkedStoreLoading || !linkedStoreQuery.trim()}
+                  className="px-3 py-1.5 rounded-lg bg-purple-600 text-white text-xs font-bold hover:bg-purple-700 disabled:opacity-50"
+                >
+                  {linkedStoreLoading ? "Searching…" : "Add Irranova"}
+                </button>
+              </div>
+              {linkedStoreError && (
+                <div className="rounded-lg bg-red-50 border border-red-200 px-2.5 py-1.5 text-xs text-red-700">
+                  {linkedStoreError}
+                </div>
+              )}
+
+              {linkedStoreEntries.map((entry) => {
+                const lo = entry.order;
+                const loNum = normalizeOrderNum(lo?.number);
+                const loUnits = expandOrderUnits(lo?.variants).filter((u) => u.status !== "removed");
+                const loFulfilled = String(lo?.fulfillment_status || "").toUpperCase() === "FULFILLED";
+                return (
+                  <div key={lo.id} className="rounded-xl border border-purple-200 bg-white p-3 space-y-2 shadow-sm">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-sm font-extrabold text-purple-950">Irranova #{loNum}</span>
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${loFulfilled ? "bg-green-100 text-green-800" : "bg-yellow-100 text-yellow-800"}`}>
+                            {lo?.fulfillment_status ? lo.fulfillment_status.replace(/_/g, " ") : "Unfulfilled"}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full bg-purple-100 text-purple-900 text-xs font-bold">
+                            {formatMoney(lo?.total_price)}{currencyCode ? ` ${currencyCode}` : " DH"}
+                          </span>
+                        </div>
+                        <div className="text-xs text-gray-600 mt-0.5">
+                          {lo?.customer || "Unknown customer"}
+                          {lo?.shipping_city ? ` · ${lo.shipping_city}` : ""}
+                          {lo?.shipping_phone ? ` · ${lo.shipping_phone}` : ""}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => removeLinkedIrranovaOrder(lo.id)}
+                        className="text-xs font-semibold text-red-600 hover:underline"
+                      >
+                        Remove
+                      </button>
+                    </div>
+
+                    {entry.warnings?.length > 0 && (
+                      <div className="rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900 space-y-0.5">
+                        {entry.warnings.map((w, wi) => (
+                          <div key={wi}>⚠ {w}</div>
+                        ))}
+                      </div>
+                    )}
+
+                    {loUnits.length > 0 && (
+                      <div className="space-y-1.5">
+                        {loUnits.map((v, vi) => (
+                          <div key={v.displayKey || vi} className="flex items-center gap-2.5 rounded-lg border border-gray-100 bg-gray-50 p-2">
+                            {v.image ? (
+                              <img src={v.image} alt="" className="w-11 h-11 rounded object-contain bg-white border border-gray-200 flex-shrink-0" />
+                            ) : (
+                              <div className="w-11 h-11 rounded bg-gray-200 flex-shrink-0" />
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs font-semibold text-gray-900 truncate">{v.title || v.sku || "Item"}</div>
+                              <div className="flex flex-wrap gap-1.5 mt-0.5 text-[10px] text-gray-600">
+                                {v.color && <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-900 font-semibold">{v.color}</span>}
+                                {v.size && <span className="px-1.5 py-0.5 rounded bg-fuchsia-100 text-fuchsia-900 font-semibold">{v.size}</span>}
+                                {v.unit_price != null && <span className="font-bold text-amber-900">{formatMoney(v.unit_price)} DH</span>}
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {entry.foData?.orders?.length > 0 && !loFulfilled && (
+                      <div className="border-t border-gray-100 pt-2 space-y-1">
+                        <div className="text-[11px] font-semibold text-gray-600">Irranova items to fulfill:</div>
+                        {entry.foData.orders.flatMap((g) => (g.lineItems || []).filter((li) => Number(li.remainingQuantity || 0) > 0)).map((li) => {
+                          const checked = entry.foData.selectedLineItemIds?.has(li.id);
+                          return (
+                            <label key={li.id} className="flex items-center gap-2 text-xs text-gray-800 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={!!checked}
+                                onChange={(e) => toggleLinkedLineItem(lo.id, li.id, e.target.checked)}
+                                className="h-4 w-4 accent-purple-600"
+                              />
+                              <span className="truncate">
+                                Fulfill {li.remainingQuantity} × {li.title || li.sku || "Item"}
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {linkedStoreEntries.length > 0 && (
+                <div className="rounded-xl border border-indigo-200 bg-white p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-bold text-indigo-900">
+                      Combined parcel: {formatCombinedDisplayName(order.number, linkedStoreEntries.map((e) => e.order))}
+                    </span>
+                    <span className="text-[11px] text-indigo-700 font-semibold">1 Irrakids order</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="text-xs font-semibold text-gray-700">Combined COD total:</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={combinedCashDraft}
+                      onChange={(e) => {
+                        combinedCashTouchedRef.current = true;
+                        setCombinedCashDraft(e.target.value);
+                      }}
+                      className="w-32 text-sm font-extrabold text-indigo-950 border border-indigo-300 rounded-lg px-2.5 py-1 bg-indigo-50/40"
+                    />
+                    <span className="text-xs font-bold text-gray-600">{currencyCode || "DH"}</span>
+                    <span className="text-[11px] text-gray-500">
+                      (Irrakids {formatMoney(order.total_price)} + Irranova {formatMoney(linkedStoreEntries.reduce((s, e) => s + (toAmountNumber(e.order?.total_price) || 0), 0))})
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-amber-800">
+                    Before sending to the delivery company/partner, you will confirm this final COD total in the Price Correction step.
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   function renderWrongItemAction() {
     if (wrongItemPending) {
       return (
@@ -1892,6 +2249,7 @@ export default function OrderLookup({ showPages = false, active = true }){
                 After fulfillment, the delivery label flow is already warming up in the background, so the popup opens much faster.
               </div>
             </div>
+            {renderCrossStoreSection({ compact: true })}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <button
                 onClick={() => {
@@ -2602,6 +2960,7 @@ export default function OrderLookup({ showPages = false, active = true }){
                 )}
               </div>
             </div>
+            {renderCrossStoreSection()}
           </div>
         )}
       </main>
@@ -2743,6 +3102,22 @@ export default function OrderLookup({ showPages = false, active = true }){
                   {foData.selectedLineItemIds.size} item(s) selected
                 </div>
               )}
+              {hasOtherStoreItems && activeLinkedEntries.length === 0 && (
+                <p className="mt-2 rounded-lg bg-red-50 border border-red-200 p-2 text-xs text-red-700 font-semibold">
+                  You checked “Also has item(s) from Irranova” but haven’t added an Irranova order yet. Add it first or uncheck the box.
+                </p>
+              )}
+              {activeLinkedEntries.length > 0 && (
+                <div className="mt-3 rounded-xl border border-purple-200 bg-purple-50 p-3 text-left text-xs text-purple-950 space-y-1">
+                  <div className="font-bold text-purple-900">
+                    Combined Cross-Store Shipment: {formatCombinedDisplayName(order.number, activeLinkedEntries.map((e) => e.order))}
+                  </div>
+                  <div>Both Shopify orders will be fulfilled and shipped as <strong>1 Irrakids parcel</strong>.</div>
+                  <div>
+                    Combined COD: <strong>{formatMoney(effectiveCombinedCash)} {currencyCode || "DH"}</strong> (confirmed again before sending to partner).
+                  </div>
+                </div>
+              )}
             </div>
             <div className="flex gap-3">
               <button
@@ -2750,9 +3125,14 @@ export default function OrderLookup({ showPages = false, active = true }){
                 className="flex-1 px-4 py-2.5 rounded-xl border border-gray-300 text-sm font-semibold text-gray-700 hover:bg-gray-50"
               >Cancel</button>
               <button
+                disabled={hasOtherStoreItems && activeLinkedEntries.length === 0}
                 onClick={() => {
                   setFulfillConfirm(false);
                   if (!order || isOrderFulfilled || wrongItemBusy) return;
+                  if (hasOtherStoreItems && activeLinkedEntries.length === 0) {
+                    setError("Add the Irranova order number first, or uncheck the Irranova option.");
+                    return;
+                  }
                   if (fulfillBusy) {
                     setError(`Order #${order.number || "—"} is already being fulfilled — see the side queue.`);
                     return;
@@ -2778,11 +3158,34 @@ export default function OrderLookup({ showPages = false, active = true }){
                       return;
                     }
                   }
+                  const linkedPayload = activeLinkedEntries.length > 0
+                    ? buildLinkedFulfillPayload(activeLinkedEntries)
+                    : [];
+                  const combinedCashAmount = linkedPayload.length > 0
+                    ? effectiveCombinedCash
+                    : null;
+                  const combinedInfo = linkedPayload.length > 0
+                    ? {
+                        linkedOrders: linkedPayload.map((lp) => ({
+                          orderName: `#${lp.order_number}`,
+                          store: lp.store,
+                          cashAmount: lp.cash_amount,
+                          description: lp.description,
+                        })),
+                        combinedCashAmount,
+                      }
+                    : null;
                   const queuedOrder = buildFulfilledQueueOrder(order, foData);
                   const queueId = enqueueFulfilledOrder(queuedOrder, {
                     fulfillState: "pending",
                     statusKey: "fulfilling",
                     statusLabel: "Fulfilling…",
+                    combinedInfo,
+                    displayOrderName: linkedPayload.length > 0
+                      ? formatCombinedDisplayName(order.number, linkedPayload)
+                      : `#${normalizeOrderNum(order.number)}`,
+                    linkedOrders: combinedInfo?.linkedOrders || [],
+                    combinedCashInput: combinedCashAmount != null ? formatMoney(combinedCashAmount) : "",
                   });
                   if (!queueId) {
                     setError("Could not queue this order for fulfillment.");
@@ -2793,10 +3196,15 @@ export default function OrderLookup({ showPages = false, active = true }){
                     orderNumber: order.number,
                     store,
                     groups,
+                    linkedOrders: linkedPayload,
+                    combinedCashAmount,
                   });
-                  resetLookupForNextOrder(`Order #${order?.number || "—"} is fulfilling in the side queue. Type the next order.`);
+                  const labelMsg = linkedPayload.length > 0
+                    ? `Combined order ${formatCombinedDisplayName(order.number, linkedPayload)} is fulfilling in the side queue.`
+                    : `Order #${order?.number || "—"} is fulfilling in the side queue. Type the next order.`;
+                  resetLookupForNextOrder(labelMsg);
                 }}
-                className="flex-1 px-4 py-2.5 rounded-xl bg-green-600 text-white text-sm font-bold hover:bg-green-700 shadow-md active:scale-[.98]"
+                className="flex-1 px-4 py-2.5 rounded-xl bg-green-600 text-white text-sm font-bold hover:bg-green-700 shadow-md active:scale-[.98] disabled:opacity-50"
               >Confirm Fulfill</button>
             </div>
           </div>
@@ -2911,11 +3319,16 @@ export default function OrderLookup({ showPages = false, active = true }){
                   {/* Order header */}
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="text-sm font-bold text-gray-900 flex items-center gap-1.5">
-                        #{item.order?.number || "—"}
+                      <div className="text-sm font-bold text-gray-900 flex flex-wrap items-center gap-1.5">
+                        <span>#{item.order?.number || "—"}</span>
                         <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded-full uppercase tracking-wide ${storeBadgeClass}`}>
                           {titleStore(itemStoreKey)}
                         </span>
+                        {(Array.isArray(item.linkedOrders) ? item.linkedOrders : []).map((lo, lIdx) => (
+                          <span key={`${lo.orderName}-${lIdx}`} className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-200">
+                            + {lo.orderName} ({lo.store || "irranova"})
+                          </span>
+                        ))}
                       </div>
                       <div className="text-[11px] text-gray-500 truncate">
                         {item.companyName || item.order?.customer || "Preparing…"}
@@ -3047,15 +3460,60 @@ export default function OrderLookup({ showPages = false, active = true }){
                         />
                       </div>
 
+                      {/* Price Correction Step (required for combined cross-store orders before dispatch) */}
+                      {item.requiresPriceConfirmation && item.actions?.handleConfirmCombinedPrice && (
+                        <div className={`rounded-lg border-2 p-2 space-y-1.5 ${item.priceCheckSatisfied ? "border-green-300 bg-green-50" : "border-amber-400 bg-amber-50"}`}>
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-[10px] font-bold uppercase tracking-wide text-gray-900">
+                              Combined COD Price
+                            </span>
+                            <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded-full ${item.priceCheckSatisfied ? "bg-green-200 text-green-900" : "bg-amber-200 text-amber-900"}`}>
+                              {item.priceCheckSatisfied ? "✓ Confirmed" : "Required"}
+                            </span>
+                          </div>
+                          <div className="text-[10px] text-gray-700">
+                            Irrakids {formatMoney(item.primaryCashAmount ?? item.order?.total_price)}
+                            {(item.linkedOrders || []).map((lo, idx) => (
+                              <span key={idx}> + {lo.store || "Irranova"} {lo.orderName}{lo.cashAmount != null ? ` (${formatMoney(lo.cashAmount)})` : ""}</span>
+                            ))}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              value={item.combinedCashInput ?? ""}
+                              onChange={(e) => item.actions.setCombinedCashInput?.(e.target.value)}
+                              placeholder="Combined DH"
+                              className="w-full text-xs font-bold border border-amber-300 bg-white rounded px-2 py-1"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => item.actions.handleConfirmCombinedPrice()}
+                              disabled={item.priceSaving || item.combinedCashInput === ""}
+                              className={`flex-shrink-0 px-2 py-1 rounded text-[11px] font-bold text-white disabled:opacity-50 ${item.priceCheckSatisfied ? "bg-green-600 hover:bg-green-700" : "bg-amber-600 hover:bg-amber-700"}`}
+                            >
+                              {item.priceSaving ? "…" : (item.priceCheckSatisfied ? "✓ Saved" : "Confirm")}
+                            </button>
+                          </div>
+                          {item.priceError && <div className="text-[10px] text-red-700 font-semibold">{item.priceError}</div>}
+                        </div>
+                      )}
+
                       {/* Send to Partner */}
                       {showSendBtn && (
                         <button
                           onClick={() => item.actions.handleSend()}
-                          disabled={item.busy}
+                          disabled={item.busy || (item.requiresPriceConfirmation && !item.priceCheckSatisfied)}
                           className="w-full px-2 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-bold hover:bg-blue-700 disabled:opacity-50 flex items-center justify-center gap-1"
                         >
                           {item.busy ? "Sending…" : (item.sendActionLabel || (item.partnerSendState?.ok === false ? "Resend to Partner" : "Send to Partner"))}
                         </button>
+                      )}
+                      {showSendBtn && item.requiresPriceConfirmation && !item.priceCheckSatisfied && (
+                        <div className="text-[10px] text-amber-800 font-semibold">
+                          Confirm the combined COD price above before sending.
+                        </div>
                       )}
                       {showSendBtn && item.partnerSendState?.noPartnerApi && item.partnerSendState?.ok !== false && (
                         <div className="text-[10px] text-amber-700 font-semibold">
@@ -3112,6 +3570,14 @@ export default function OrderLookup({ showPages = false, active = true }){
               order={order}
               store={store}
               open={true}
+              combinedInfo={activeLinkedEntries.length > 0 ? {
+                linkedOrders: activeLinkedEntries.map((e) => ({
+                  orderName: `#${normalizeOrderNum(e.order?.number)}`,
+                  store: e.store || "irranova",
+                  cashAmount: toAmountNumber(e.order?.total_price),
+                })),
+                combinedCashAmount: effectiveCombinedCash,
+              } : null}
               onClose={() => setShowDeliveryPopup(false)}
               onQueued={handleForegroundPrintQueued}
             />
@@ -3137,6 +3603,7 @@ export default function OrderLookup({ showPages = false, active = true }){
               open={false}
               autoRunWhenHidden={true}
               prepared={queueItem.prepared || null}
+              combinedInfo={queueItem.combinedInfo || null}
               onClose={() => {}}
               onQueued={(payload) => handleQueueItemQueued(queueItem.queueId, payload)}
               onStateChange={(nextState) => handleQueueItemStateChange(queueItem.queueId, nextState)}
