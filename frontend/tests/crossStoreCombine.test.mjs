@@ -9,6 +9,11 @@ import {
   formatCombinedDisplayName,
   isCombinedPriceConfirmationRequired,
 } from "../src/lib/crossStoreCombine.js";
+import {
+  formatSalesChannelLabel,
+  parseCommentLines,
+  parseScreenshotTimeline,
+} from "../src/lib/orderNoteTimeline.js";
 
 test("formats combined display name and sums primary + linked COD totals", () => {
   const display = formatCombinedDisplayName("10001", [
@@ -119,4 +124,22 @@ test("builds backend linked fulfill payload with selected fulfillment items", ()
       description: "Blue Dress",
     },
   ]);
+});
+
+test("parses shared screenshot timeline and comments for both primary and linked orders", () => {
+  const note = [
+    "Customer asked to deliver after 4pm",
+    "Snip by Sara",
+    "At: 2026-12-08T10:00:00Z",
+    "Link: https://storage.googleapis.com/bucket/snip1.png",
+    "Keep together with Irrakids",
+  ].join("\n");
+  const shots = parseScreenshotTimeline(note);
+  assert.equal(shots.length, 1);
+  assert.equal(shots[0].agent, "Sara");
+  assert.equal(shots[0].url, "/api/proxy-image?url=https%3A%2F%2Fstorage.googleapis.com%2Fbucket%2Fsnip1.png");
+  const comments = parseCommentLines(note, shots);
+  assert.deepEqual(comments, ["Customer asked to deliver after 4pm", "Keep together with Irrakids"]);
+  assert.equal(formatSalesChannelLabel("web"), "Online Store");
+  assert.equal(formatSalesChannelLabel("iphone"), "Mobile App");
 });
