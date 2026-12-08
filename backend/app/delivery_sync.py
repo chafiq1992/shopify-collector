@@ -633,3 +633,82 @@ async def update_delivery_order_price(
             "reason": "delivery_request_failed",
             "detail": f"Could not update order price ({type(exc).__name__})",
         }
+
+
+async def set_exchange_order_in_delivery(
+    *,
+    delivery_url: str,
+    admin_token: str,
+    primary_store: str,
+    primary_order_number: str | None = None,
+    delivery_order_id: int | None = None,
+    exchange_order_number: str,
+    exchange_store: str | None = None,
+    returned_items: str | None = None,
+    actor_name: str | None = None,
+    client_factory: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Attach the exchanged old order number on a Delivery order (or queue row).
+
+    Calls ``PUT /ext/admin/orders/{delivery_order_id}/exchange`` when the Delivery
+    order already exists, or ``POST /ext/admin/orders/exchange`` by
+    ``(merchant_id, order_name)`` so queue rows also preserve the exchange ref.
+    """
+    base_url = str(delivery_url or "").strip().rstrip("/")
+    token = str(admin_token or "").strip()
+    merchant_id = merchant_id_for_store(primary_store)
+    ex_clean = _normalize_order_name(exchange_order_number)
+    primary_clean = _normalize_order_name(primary_order_number)
+    if not base_url or not token or not ex_clean:
+        return {"ok": False, "reason": "not_configured"}
+    if not delivery_order_id and (merchant_id is None or not primary_clean):
+        return {"ok": False, "reason": "missing_primary_reference"}
+
+    payload: dict[str, Any] = {
+        "exchange_for": f"#{ex_clean}",
+    }
+    if exchange_store and str(exchange_store).strip():
+        payload["exchange_store"] = str(exchange_store).strip().lower()
+    if returned_items is not None:
+        payload["returned_items"] = str(returned_items).strip()
+    if actor_name:
+        payload["actor_name"] = str(actor_name).strip()
+
+    headers = {"X-Admin-Token": token}
+    factory = client_factory or httpx.AsyncClient
+    try:
+        async with factory(timeout=15.0) as client:
+            if delivery_order_id:
+                resp = await client.put(
+                    f"{base_url}/ext/admin/orders/{int(delivery_order_id)}/exchange",
+                    headers=headers,
+                    json=payload,
+                )
+            else:
+                payload["merchant_id"] = int(merchant_id)  # type: ignore[arg-type]
+                payload["order_name"] = f"#{primary_clean}"
+                resp = await client.post(
+                    f"{base_url}/ext/admin/orders/exchange",
+                    headers=headers,
+                    json=payload,
+                )
+            body = {}
+            try:
+                body = resp.json() or {}
+            except Exception:
+                body = {}
+            if resp.status_code >= 400:
+                detail = str(body.get("detail") or body.get("message") or f"HTTP {resp.status_code}").strip()
+                return {
+                    "ok": False,
+                    "status": resp.status_code,
+                    "reason": "exchange_link_rejected",
+                    "detail": detail,
+                }
+            return {"ok": True, "status": resp.status_code, **body}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "reason": "delivery_request_failed",
+            "detail": f"Could not attach exchange order in Delivery ({type(exc).__name__})",
+        }

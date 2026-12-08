@@ -297,7 +297,7 @@ function CityDropdown({ value, onChange, options, placeholder = "City", classNam
   );
 }
 
-export default function DeliveryLabelPopup({ order, store, open = false, autoRunWhenHidden = false, prepared = null, combinedInfo = null, onClose, onQueued, onStateChange }) {
+export default function DeliveryLabelPopup({ order, store, open = false, autoRunWhenHidden = false, prepared = null, combinedInfo = null, exchangeInfo = null, onClose, onQueued, onStateChange }) {
   const orderNum = String(order?.number || "").replace(/^#/, "").trim();
   const orderName = `#${orderNum}`;
   const shouldRunLiveFlow = open || autoRunWhenHidden;
@@ -348,6 +348,36 @@ export default function DeliveryLabelPopup({ order, store, open = false, autoRun
   const [lateLinkQuery, setLateLinkQuery] = useState("");
   const [lateLinkLoading, setLateLinkLoading] = useState(false);
   const [lateLinkError, setLateLinkError] = useState("");
+  const exchangeAttachedRef = useRef(false);
+  const activeExchangeFor = String(
+    prepared?.exchangeForOrderName ||
+    (exchangeInfo?.orderNumber ? `#${String(exchangeInfo.orderNumber).replace(/^#/, "")}` : "")
+  ).trim();
+  const activeExchangeStore = String(prepared?.exchangeForStore || exchangeInfo?.store || "").trim();
+
+  useEffect(() => {
+    if (!deliveryOrderId || !exchangeInfo?.orderNumber || prepared?.exchangeForOrderName || exchangeAttachedRef.current) return;
+    exchangeAttachedRef.current = true;
+    const cleanEx = String(exchangeInfo.orderNumber).replace(/^#/, "").trim();
+    if (!cleanEx) return;
+    authFetch("/api/delivery-exchange/link", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        primary_store: store || "irrakids",
+        primary_order_number: orderNum,
+        delivery_order_id: Number(deliveryOrderId),
+        exchange_order_number: cleanEx,
+        exchange_store: exchangeInfo.store || store || "irrakids",
+        returned_items: exchangeInfo.returnedItems || null,
+      }),
+    }).then((res) => {
+      if (res.ok) addLog(`Exchange linked: #${cleanEx}`);
+      else exchangeAttachedRef.current = false;
+    }).catch(() => {
+      exchangeAttachedRef.current = false;
+    });
+  }, [deliveryOrderId, exchangeInfo, prepared?.exchangeForOrderName, store, orderNum]);
   const [lateLinkCandidate, setLateLinkCandidate] = useState(null);
   const [lateLinkFulfill, setLateLinkFulfill] = useState(true);
   const logEndRef = useRef(null);
@@ -1829,6 +1859,11 @@ export default function DeliveryLabelPopup({ order, store, open = false, autoRun
               {linkedOrders.length > 0 && (
                 <span className="inline-flex items-center rounded-full bg-purple-100 border border-purple-200 px-2 py-0.5 text-[10px] font-bold text-purple-800">
                   Combined (1 Irrakids parcel)
+                </span>
+              )}
+              {activeExchangeFor && (
+                <span className="inline-flex items-center rounded-full bg-amber-100 border border-amber-200 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                  ⇄ Exchange {activeExchangeFor}{activeExchangeStore ? ` (${activeExchangeStore})` : ""}
                 </span>
               )}
             </div>

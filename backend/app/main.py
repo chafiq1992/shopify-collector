@@ -2585,6 +2585,244 @@ lineItems(first: 50) {
 """
 
 
+_CUSTOMER_RECENT_ORDERS_GQL = """
+query CustomerRecentOrdersCrossStore($custQuery: String!, $orderQuery: String!, $first: Int!) {
+  customers(first: 5, query: $custQuery, sortKey: UPDATED_AT, reverse: true) {
+    nodes {
+      id
+      displayName
+      phone
+      orders(first: $first, sortKey: CREATED_AT, reverse: true) {
+        nodes {
+          id
+          name
+          createdAt
+          cancelledAt
+          displayFulfillmentStatus
+          displayFinancialStatus
+          tags
+          totalPriceSet { shopMoney { amount currencyCode } }
+          customer { displayName phone }
+          shippingAddress { name phone city }
+          billingAddress { name phone city }
+          lineItems(first: 6) {
+            nodes { title quantity variantTitle }
+          }
+        }
+      }
+    }
+  }
+  orders(first: $first, query: $orderQuery, sortKey: CREATED_AT, reverse: true) {
+    nodes {
+      id
+      name
+      createdAt
+      cancelledAt
+      displayFulfillmentStatus
+      displayFinancialStatus
+      tags
+      totalPriceSet { shopMoney { amount currencyCode } }
+      customer { displayName phone }
+      shippingAddress { name phone city }
+      billingAddress { name phone city }
+      lineItems(first: 6) {
+        nodes { title quantity variantTitle }
+      }
+    }
+  }
+}
+"""
+
+
+def _recent_order_phone_last9(raw: Optional[str]) -> str:
+    digits = re.sub(r"\D+", "", str(raw or ""))
+    if not digits:
+        return ""
+    return digits[-9:] if len(digits) > 9 else digits
+
+
+def _node_matches_phone_last9(node: Dict[str, Any], target_last9: str) -> bool:
+    if not target_last9:
+        return True
+    shipping = node.get("shippingAddress") or {}
+    billing = node.get("billingAddress") or {}
+    customer = node.get("customer") or {}
+    candidates = [
+        shipping.get("phone"),
+        billing.get("phone"),
+        customer.get("phone"),
+    ]
+    for cand in candidates:
+        if _recent_order_phone_last9(cand) == target_last9:
+            return True
+    return False
+
+
+def _format_recent_customer_order(node: Dict[str, Any], store_key: str) -> Dict[str, Any]:
+    name = str(node.get("name") or "").strip()
+    number = name.lstrip("#")
+    total_money = ((node.get("totalPriceSet") or {}).get("shopMoney") or {})
+    shipping = node.get("shippingAddress") or {}
+    billing = node.get("billingAddress") or {}
+    customer = node.get("customer") or {}
+    item_nodes = ((node.get("lineItems") or {}).get("nodes") or [])
+    parts: List[str] = []
+    for li in item_nodes:
+        if not isinstance(li, dict):
+            continue
+        title = str(li.get("title") or "").strip()
+        vtitle = str(li.get("variantTitle") or "").strip()
+        qty = int(li.get("quantity") or 1)
+        label = title
+        if vtitle and vtitle.lower() != "default title":
+            label = f"{title} ({vtitle})" if title else vtitle
+        if label:
+            parts.append(f"{label} x{qty}" if qty > 1 else label)
+    item_summary = ", ".join(parts)
+    if len(item_summary) > 140:
+        item_summary = item_summary[:139] + "…"
+    return {
+        "store": store_key,
+        "id": str(node.get("id") or ""),
+        "number": number,
+        "name": name or (f"#{number}" if number else ""),
+        "created_at": node.get("createdAt") or "",
+        "cancelled_at": node.get("cancelledAt"),
+        "fulfillment_status": node.get("displayFulfillmentStatus") or "",
+        "financial_status": node.get("displayFinancialStatus") or "",
+        "total_price": total_money.get("amount") or "0",
+        "currency_code": total_money.get("currencyCode") or "",
+        "customer": (shipping.get("name") or customer.get("displayName") or billing.get("name") or "").strip(),
+        "shipping_city": (shipping.get("city") or billing.get("city") or "").strip(),
+        "phone": (shipping.get("phone") or customer.get("phone") or billing.get("phone") or "").strip(),
+        "tags": list(node.get("tags") or []),
+        "item_summary": item_summary,
+    }
+
+
+@app.get("/api/orders/customer-recent")
+async def customer_recent_orders_cross_store(
+    phone: Optional[str] = Query(None, description="Customer phone number"),
+    customer_name: Optional[str] = Query(None, description="Fallback customer name if phone matches nothing"),
+    exclude_order_number: Optional[str] = Query(None, description="Current order number to exclude"),
+    exclude_store: Optional[str] = Query(None, description="Current order store to exclude"),
+    exclude_order_gid: Optional[str] = Query(None, description="Current order Shopify GID to exclude"),
+    limit_per_store: int = Query(10, ge=1, le=20),
+    _user: User = Depends(get_current_user),  # type: ignore
+):
+    """Return a customer's recent orders across both Irrakids and Irranova (newest first),
+    excluding the current exchange order being processed."""
+    from .confirmation_routes import _confirmation_phone_variants
+
+    raw_phone = (phone or "").strip()
+    raw_name = (customer_name or "").strip()
+    ex_num = str(exclude_order_number or "").strip().lstrip("#")
+    ex_store = str(exclude_store or "").strip().lower()
+    ex_gid = str(exclude_order_gid or "").strip()
+
+    phone_info = _confirmation_phone_variants(raw_phone) if raw_phone else {"normalized_phone": "", "variants": []}
+    normalized_phone = str(phone_info.get("normalized_phone") or "").strip()
+    variants: List[str] = [str(v).strip() for v in (phone_info.get("variants") or []) if str(v).strip()]
+    target_last9 = _recent_order_phone_last9(normalized_phone or raw_phone)
+
+    if not variants and len(raw_name) < 3:
+        return {"ok": True, "normalized_phone": normalized_phone, "orders": []}
+
+    def _safe_q(val: str) -> str:
+        return val.replace("\\", "").replace('"', "").strip()
+
+    if variants:
+        cust_terms = [f'phone:"{_safe_q(v)}"' for v in variants[:4]]
+        order_terms = [f'phone:"{_safe_q(v)}"' for v in variants[:4]] + [f'"{_safe_q(v)}"' for v in variants[:2]]
+        cust_query = " OR ".join(cust_terms)
+        order_query = f"status:any ({' OR '.join(order_terms)})"
+    else:
+        safe_name = _safe_q(raw_name)
+        cust_query = f'"{safe_name}"'
+        order_query = f'status:any "{safe_name}"'
+
+    async def _fetch_store(sk: str) -> List[Dict[str, Any]]:
+        domain, token, _ = await resolve_store_settings_effective(sk)
+        if not domain or not token:
+            return []
+        try:
+            data = await shopify_graphql(
+                _CUSTOMER_RECENT_ORDERS_GQL,
+                {"custQuery": cust_query, "orderQuery": order_query, "first": int(limit_per_store)},
+                store=sk,
+            )
+        except Exception:
+            return []
+        seen_ids: set[str] = set()
+        raw_nodes: List[Dict[str, Any]] = []
+        for cust in (((data or {}).get("customers") or {}).get("nodes") or []):
+            if not isinstance(cust, dict):
+                continue
+            # If searching by phone, verify customer phone matches when present
+            cust_phone_last9 = _recent_order_phone_last9(cust.get("phone"))
+            if target_last9 and cust_phone_last9 and cust_phone_last9 != target_last9:
+                continue
+            for o_node in (((cust.get("orders") or {}).get("nodes") or [])):
+                if not isinstance(o_node, dict):
+                    continue
+                oid = str(o_node.get("id") or "")
+                if not oid or oid in seen_ids:
+                    continue
+                seen_ids.add(oid)
+                raw_nodes.append(o_node)
+        for o_node in (((data or {}).get("orders") or {}).get("nodes") or []):
+            if not isinstance(o_node, dict):
+                continue
+            oid = str(o_node.get("id") or "")
+            if not oid or oid in seen_ids:
+                continue
+            if target_last9 and not _node_matches_phone_last9(o_node, target_last9):
+                continue
+            seen_ids.add(oid)
+            raw_nodes.append(o_node)
+
+        # Fallback to customer name search if phone returned nothing
+        if not raw_nodes and variants and len(raw_name) >= 3:
+            safe_name = _safe_q(raw_name)
+            try:
+                fb = await shopify_graphql(
+                    _CUSTOMER_RECENT_ORDERS_GQL,
+                    {"custQuery": f'"{safe_name}"', "orderQuery": f'status:any "{safe_name}"', "first": int(limit_per_store)},
+                    store=sk,
+                )
+                for cust in (((fb or {}).get("customers") or {}).get("nodes") or []):
+                    if not isinstance(cust, dict):
+                        continue
+                    for o_node in (((cust.get("orders") or {}).get("nodes") or [])):
+                        if not isinstance(o_node, dict):
+                            continue
+                        oid = str(o_node.get("id") or "")
+                        if oid and oid not in seen_ids:
+                            seen_ids.add(oid)
+                            raw_nodes.append(o_node)
+            except Exception:
+                pass
+
+        out: List[Dict[str, Any]] = []
+        for node in raw_nodes:
+            formatted = _format_recent_customer_order(node, sk)
+            if ex_gid and formatted["id"] == ex_gid:
+                continue
+            if ex_num and formatted["number"] == ex_num and (not ex_store or sk == ex_store):
+                continue
+            out.append(formatted)
+        return out
+
+    per_store = await asyncio.gather(_fetch_store("irrakids"), _fetch_store("irranova"))
+    combined: List[Dict[str, Any]] = [item for batch in per_store for item in batch]
+    combined.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
+    return {
+        "ok": True,
+        "normalized_phone": normalized_phone,
+        "orders": combined[:20],
+    }
+
+
 @app.get("/api/orders")
 async def list_orders(
     limit: int = Query(25, ge=1, le=250),
@@ -4467,12 +4705,29 @@ class LinkedFulfillOrder(BaseModel):
     cash_amount: Optional[float] = None
     description: Optional[str] = None
 
+class ExchangeOrderLink(BaseModel):
+    order_number: str = Field(min_length=1, max_length=64)
+    store: Optional[str] = None
+    order_gid: Optional[str] = None
+    returned_items: Optional[str] = None
+
+
 class FulfillRequest(BaseModel):
     lineItemsByFulfillmentOrder: Optional[List[FulfillSelectionGroup]] = None
     notifyCustomer: Optional[bool] = False
     order_number: Optional[str] = None
     linked_orders: Optional[List[LinkedFulfillOrder]] = None
     combined_cash_amount: Optional[float] = None
+    exchange_order: Optional[ExchangeOrderLink] = None
+
+
+class ExchangeLinkRequest(BaseModel):
+    primary_store: str = "irrakids"
+    primary_order_number: Optional[str] = None
+    delivery_order_id: Optional[int] = None
+    exchange_order_number: str = Field(min_length=1, max_length=64)
+    exchange_store: Optional[str] = None
+    returned_items: Optional[str] = None
 
 
 class CrossStoreLinkRequest(BaseModel):
@@ -4651,6 +4906,7 @@ if HAVE_AUTH_DB:
 
         store_key = _normalize_store(store)
         linked_inputs = list(getattr(body, "linked_orders", None) or [])
+        exchange_input = getattr(body, "exchange_order", None)
         combined_cash_amount = getattr(body, "combined_cash_amount", None)
         primary_order_num = (getattr(body, "order_number", None) or "").strip().lstrip("#") or None
         delivery_linked_payloads: List[Dict[str, Any]] = []
@@ -4761,6 +5017,14 @@ if HAVE_AUTH_DB:
                 {"store": x["store"], "order_number": x["order_number"]}
                 for x in delivery_linked_payloads
             ]
+        if exchange_input is not None:
+            ex_num_clean = str(exchange_input.order_number or "").strip().lstrip("#")
+            if ex_num_clean:
+                primary_meta["exchange_order"] = {
+                    "order_number": ex_num_clean,
+                    "store": _normalize_store(exchange_input.store or store_key),
+                    "returned_items": (exchange_input.returned_items or "").strip() or None,
+                }
         await _record_user_action(
             session,
             user_id=user.id,
@@ -4786,10 +5050,12 @@ if HAVE_AUTH_DB:
         delivery_sync = None
         delivery_label = None
         final_link_res = prelink_res
+        exchange_res = None
         try:
             from .delivery_sync import (
                 link_orders_in_delivery,
                 prepare_delivery_label,
+                set_exchange_order_in_delivery,
                 sync_fulfilled_order_to_delivery,
             )
 
@@ -4830,6 +5096,30 @@ if HAVE_AUTH_DB:
                         delivery_label["linkedOrderNames"] = final_link_res.get("linkedOrderNames")
                         delivery_label["cashAmount"] = final_link_res.get("cashAmount")
                     _lap("link_attach")
+                if exchange_input is not None:
+                    ex_num_clean = str(exchange_input.order_number or "").strip().lstrip("#")
+                    if ex_num_clean:
+                        ex_store_clean = _normalize_store(exchange_input.store or store_key)
+                        exchange_res = await set_exchange_order_in_delivery(
+                            delivery_url=DELVERY_BACKEND_URL,
+                            admin_token=DELVERY_ADMIN_TOKEN,
+                            primary_store=store_key,
+                            primary_order_number=primary_order_num,
+                            delivery_order_id=(
+                                int(delivery_label["deliveryOrderId"])
+                                if (delivery_label or {}).get("deliveryOrderId")
+                                else None
+                            ),
+                            exchange_order_number=ex_num_clean,
+                            exchange_store=ex_store_clean,
+                            returned_items=exchange_input.returned_items,
+                            actor_name=getattr(user, "name", None) or getattr(user, "email", None) or "order_lookup",
+                            client_factory=_shared_delivery_http_client,
+                        )
+                        if exchange_res.get("ok") and isinstance(delivery_label, dict):
+                            delivery_label["exchangeForOrderName"] = exchange_res.get("exchangeForOrderName") or f"#{ex_num_clean}"
+                            delivery_label["exchangeForStore"] = exchange_res.get("exchangeForStore") or ex_store_clean
+                        _lap("exchange_attach")
         except Exception as exc:
             logger.warning(
                 "Immediate Delivery intake failed after Shopify fulfillment",
@@ -4877,6 +5167,8 @@ if HAVE_AUTH_DB:
         if linked_inputs:
             payload_out["linked_results"] = linked_results
             payload_out["link_result"] = final_link_res
+        if exchange_input is not None:
+            payload_out["exchange_result"] = exchange_res
         return payload_out
 
 
@@ -4979,6 +5271,39 @@ if HAVE_AUTH_DB:
             "link": link_res,
             "linked_results": linked_results,
         }
+
+    @app.post("/api/delivery-exchange/link")
+    async def delivery_exchange_link(
+        body: ExchangeLinkRequest,
+        user: User = Depends(get_current_user),  # type: ignore
+    ):
+        """Attach an exchanged old order number onto an order (or queue row) in Delivery."""
+        primary_store = _normalize_store(body.primary_store or "irrakids")
+        ex_num = str(body.exchange_order_number or "").strip().lstrip("#")
+        if not ex_num:
+            raise HTTPException(status_code=400, detail="exchange_order_number is required")
+        ex_store = _normalize_store(body.exchange_store or primary_store) if body.exchange_store else None
+        from .delivery_sync import set_exchange_order_in_delivery
+
+        res = await set_exchange_order_in_delivery(
+            delivery_url=DELVERY_BACKEND_URL,
+            admin_token=DELVERY_ADMIN_TOKEN,
+            primary_store=primary_store,
+            primary_order_number=body.primary_order_number,
+            delivery_order_id=body.delivery_order_id,
+            exchange_order_number=ex_num,
+            exchange_store=ex_store,
+            returned_items=body.returned_items,
+            actor_name=getattr(user, "name", None) or getattr(user, "email", None) or "order_lookup",
+            client_factory=_shared_delivery_http_client,
+        )
+        if not res.get("ok"):
+            status_code = int(res.get("status") or 502)
+            raise HTTPException(
+                status_code=status_code if 400 <= status_code < 600 else 502,
+                detail=str(res.get("detail") or res.get("reason") or "Failed to link exchange order in Delivery"),
+            )
+        return {"ok": True, "exchange": res}
 
 @app.get("/api/orders/{order_gid:path}/fulfillment-orders")
 async def get_fulfillment_orders(

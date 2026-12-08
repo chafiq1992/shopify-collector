@@ -204,3 +204,49 @@ export function canDispatchWithPriceCheck({
   if (confirmed === null || confirmed < 0 || draft === null || draft < 0) return false;
   return roundMoney(confirmed) === roundMoney(draft);
 }
+
+export function hasExchangeTag(orderOrTags) {
+  const tags = Array.isArray(orderOrTags)
+    ? orderOrTags
+    : (Array.isArray(orderOrTags?.tags) ? orderOrTags.tags : []);
+  return tags.some((t) => String(t || "").trim().toLowerCase() === "ch");
+}
+
+export function filterCustomerRecentOrders(
+  orders = [],
+  { currentStore = "", currentOrderNumber = "", currentOrderGid = "" } = {},
+) {
+  const curStore = String(currentStore || "").trim().toLowerCase();
+  const curNum = normalizeOrderNum(currentOrderNumber);
+  const curGid = String(currentOrderGid || "").trim();
+  const seen = new Set();
+  const out = [];
+  for (const item of Array.isArray(orders) ? orders : []) {
+    if (!item || typeof item !== "object") continue;
+    const itemStore = String(item.store || "").trim().toLowerCase();
+    const itemNum = normalizeOrderNum(item.number || item.name);
+    const itemGid = String(item.id || "").trim();
+    if (curGid && itemGid && itemGid === curGid) continue;
+    if (curNum && itemNum && itemNum === curNum && (!curStore || !itemStore || itemStore === curStore)) continue;
+    const dedupKey = `${itemStore}:${itemGid || itemNum}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    out.push(item);
+  }
+  out.sort((a, b) => String(b?.created_at || "").localeCompare(String(a?.created_at || "")));
+  return out;
+}
+
+export function buildExchangeOrderPayload(entry, { enabled = false, returnedItems = "" } = {}) {
+  if (!enabled || !entry?.order) return null;
+  const num = normalizeOrderNum(entry.order.number || entry.order.name);
+  if (!num) return null;
+  const store = String(entry.store || "").trim().toLowerCase() || "irrakids";
+  const cleanedItems = String(returnedItems || "").trim();
+  return {
+    order_number: num,
+    store,
+    order_gid: entry.order.id ? String(entry.order.id) : null,
+    returned_items: cleanedItems || null,
+  };
+}

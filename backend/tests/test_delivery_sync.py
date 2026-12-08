@@ -389,6 +389,60 @@ class UnsentListTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(found, {"ok": True, "found": True})
 
+    async def test_set_exchange_order_in_delivery_supports_order_id_and_queue_fallback(self):
+        from backend.app.delivery_sync import set_exchange_order_in_delivery
+
+        calls = []
+        routes = {
+            ("PUT", "/ext/admin/orders/4242/exchange"): _Response({
+                "orderId": 4242,
+                "isChange": True,
+                "exchangeForOrderName": "#110827",
+                "exchangeForStore": "irranova",
+            }),
+            ("POST", "/ext/admin/orders/exchange"): _Response({
+                "mode": "queue",
+                "isChange": True,
+                "exchangeForOrderName": "#182900",
+                "exchangeForStore": "irrakids",
+            }),
+        }
+        client_factory = lambda **kwargs: _RoutedClient(routes, calls, **kwargs)
+
+        res_order = await set_exchange_order_in_delivery(
+            delivery_url="https://delivery.example/",
+            admin_token="test-token",
+            primary_store="irrakids",
+            primary_order_number="#183500",
+            delivery_order_id=4242,
+            exchange_order_number="110827",
+            exchange_store="irranova",
+            returned_items="Blue Sneakers 40",
+            client_factory=client_factory,
+        )
+        self.assertTrue(res_order["ok"])
+        self.assertEqual(res_order["exchangeForOrderName"], "#110827")
+        self.assertEqual(calls[0][0], "PUT")
+        self.assertEqual(calls[0][2]["json"]["exchange_for"], "#110827")
+        self.assertEqual(calls[0][2]["json"]["exchange_store"], "irranova")
+        self.assertEqual(calls[0][2]["json"]["returned_items"], "Blue Sneakers 40")
+
+        res_queue = await set_exchange_order_in_delivery(
+            delivery_url="https://delivery.example/",
+            admin_token="test-token",
+            primary_store="irrakids",
+            primary_order_number="#183500",
+            delivery_order_id=None,
+            exchange_order_number="#182900",
+            exchange_store="irrakids",
+            client_factory=client_factory,
+        )
+        self.assertTrue(res_queue["ok"])
+        self.assertEqual(calls[1][0], "POST")
+        self.assertEqual(calls[1][2]["json"]["merchant_id"], 7)
+        self.assertEqual(calls[1][2]["json"]["order_name"], "#183500")
+        self.assertEqual(calls[1][2]["json"]["exchange_for"], "#182900")
+
 
 async def _record_sleep(sleeps, delay):
     sleeps.append(delay)

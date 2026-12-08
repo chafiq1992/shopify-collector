@@ -10,11 +10,14 @@ import { unsentAgeLabel, unsentReasonLabel } from "../lib/unsentDelivery";
 import { applyPurchaseOrderBadges, badgeVariantInputs, createPurchaseOrderWatcher } from "../lib/purchaseOrderBadges";
 import { createPrintRequestId, enqueueDeliveryLabel } from "../lib/printSubmission.js";
 import {
+  buildExchangeOrderPayload,
   buildLinkedFulfillPayload,
   calculateCombinedCashAmount,
   detectCombinedOrderWarnings,
+  filterCustomerRecentOrders,
   formatCombinedDisplayName,
   formatMoney,
+  hasExchangeTag,
   normalizeOrderNum,
   toAmountNumber,
 } from "../lib/crossStoreCombine";
@@ -204,6 +207,20 @@ const API = {
     });
     recentTagsCache.set(cacheKey, { value: null, expiresAt: 0, promise: request });
     return request;
+  },
+  async fetchCustomerRecentOrders({ phone, customerName, excludeOrderNumber, excludeStore, excludeOrderGid, signal } = {}) {
+    const params = new URLSearchParams();
+    if (phone) params.set("phone", String(phone).trim());
+    if (customerName) params.set("customer_name", String(customerName).trim());
+    if (excludeOrderNumber) params.set("exclude_order_number", normalizeOrderNum(excludeOrderNumber));
+    if (excludeStore) params.set("exclude_store", String(excludeStore).trim().toLowerCase());
+    if (excludeOrderGid) params.set("exclude_order_gid", String(excludeOrderGid).trim());
+    const res = await authFetch(`/api/orders/customer-recent?${params.toString()}`, {
+      signal,
+      headers: authHeaders(),
+    });
+    if (!res.ok) throw new Error("Failed to fetch customer recent orders");
+    return res.json();
   }
 };
 
@@ -444,6 +461,17 @@ export default function OrderLookup({ showPages = false, active = true }){
   const [combinedCashDraft, setCombinedCashDraft] = useState("");
   const combinedCashTouchedRef = useRef(false);
   const linkedOrderAnchorRef = useRef(null);
+  const [customerRecentOrders, setCustomerRecentOrders] = useState([]);
+  const [customerRecentLoading, setCustomerRecentLoading] = useState(false);
+  const [customerRecentError, setCustomerRecentError] = useState("");
+  const [exchangeManualStore, setExchangeManualStore] = useState(() => readCurrentStore("irrakids"));
+  const [exchangeManualQuery, setExchangeManualQuery] = useState("");
+  const [exchangeOrderEntry, setExchangeOrderEntry] = useState(null);
+  const [exchangeOrderLoading, setExchangeOrderLoading] = useState(false);
+  const [exchangeOrderError, setExchangeOrderError] = useState("");
+  const [exchangeLinkChecked, setExchangeLinkChecked] = useState(true);
+  const [exchangeReturnedItems, setExchangeReturnedItems] = useState("");
+  const exchangeOrderAnchorRef = useRef(null);
   const [printQueueStorageKey] = useState(() => {
     const userId = loadAuth()?.user?.id;
     return userId ? `collector-delivery-prints:${userId}` : null;
@@ -652,6 +680,15 @@ export default function OrderLookup({ showPages = false, active = true }){
     setLinkedStoreEntries([]);
     setCombinedCashDraft("");
     combinedCashTouchedRef.current = false;
+    setCustomerRecentOrders([]);
+    setCustomerRecentLoading(false);
+    setCustomerRecentError("");
+    setExchangeManualQuery("");
+    setExchangeOrderEntry(null);
+    setExchangeOrderLoading(false);
+    setExchangeOrderError("");
+    setExchangeLinkChecked(true);
+    setExchangeReturnedItems("");
     if (location.pathname === "/order-lookup") try {
       const params = new URLSearchParams(location.search);
       params.delete("q");
@@ -825,6 +862,9 @@ export default function OrderLookup({ showPages = false, active = true }){
           extraBody.combined_cash_amount = job.combinedCashAmount;
         }
       }
+      if (job.exchangeOrder && job.exchangeOrder.order_number) {
+        extraBody.exchange_order = job.exchangeOrder;
+      }
       const res = job.groups
         ? await API.fulfillWithSelection(job.orderId, job.store, job.groups, job.orderNumber, extraBody)
         : await API.fulfill(job.orderId, job.store, job.orderNumber, extraBody);
@@ -903,6 +943,15 @@ export default function OrderLookup({ showPages = false, active = true }){
     setLinkedStoreEntries([]);
     setCombinedCashDraft("");
     combinedCashTouchedRef.current = false;
+    setCustomerRecentOrders([]);
+    setCustomerRecentLoading(false);
+    setCustomerRecentError("");
+    setExchangeManualQuery("");
+    setExchangeOrderEntry(null);
+    setExchangeOrderLoading(false);
+    setExchangeOrderError("");
+    setExchangeLinkChecked(true);
+    setExchangeReturnedItems("");
     try {
       const found = await API.searchOneByNumber(n, store);
       if (searchTokenRef.current !== token) return;
@@ -1146,6 +1195,10 @@ export default function OrderLookup({ showPages = false, active = true }){
     }
     
     steps.push({ key: 'tags', label: 'Tags' });
+    if (hasExchangeTag(order) && exchangeOrderEntry?.order) {
+      const exNum = normalizeOrderNum(exchangeOrderEntry.order.number);
+      steps.push({ key: 'exchange-order', label: `Exchange #${exNum || ''}` });
+    }
     if (String(store || "").trim().toLowerCase() === "irrakids" && hasOtherStoreItems && linkedStoreEntries.length > 0) {
       linkedStoreEntries.forEach((entry, idx) => {
         const loNum = normalizeOrderNum(entry?.order?.number);
@@ -1154,7 +1207,7 @@ export default function OrderLookup({ showPages = false, active = true }){
     }
     steps.push({ key: 'fulfillment-action', label: 'Fulfillment Action' });
     return steps;
-  }, [order, unfulfilledItems, removedItems, screenshotTimeline, store, hasOtherStoreItems, linkedStoreEntries]);
+  }, [order, unfulfilledItems, removedItems, screenshotTimeline, store, hasOtherStoreItems, linkedStoreEntries, exchangeOrderEntry]);
 
   const guideStepIndex = useMemo(() => {
     if (!activeGuideSection) return -1;
@@ -1418,6 +1471,364 @@ export default function OrderLookup({ showPages = false, active = true }){
   }
 
   const isPrimaryIrrakids = String(store || "").trim().toLowerCase() === "irrakids";
+  const isExchangeTaggedOrder = useMemo(
+    () => !!order && !isOrderCancelled && hasExchangeTag(order),
+    [order, isOrderCancelled],
+  );
+  const activeExchangePayload = useMemo(
+    () => (isExchangeTaggedOrder
+      ? buildExchangeOrderPayload(exchangeOrderEntry, {
+          enabled: exchangeLinkChecked,
+          returnedItems: exchangeReturnedItems,
+        })
+      : null),
+    [isExchangeTaggedOrder, exchangeOrderEntry, exchangeLinkChecked, exchangeReturnedItems],
+  );
+
+  useEffect(() => {
+    setExchangeManualStore(String(store || "irrakids").trim().toLowerCase() || "irrakids");
+  }, [store]);
+
+  const exchangeCustomerPhone = useMemo(() => {
+    if (!order) return "";
+    return String(
+      overrideInfo?.shippingAddress?.phone ||
+      order.shipping_phone ||
+      overrideInfo?.phone ||
+      overrideInfo?.customer?.phone ||
+      order.billing_phone ||
+      ""
+    ).trim();
+  }, [order, overrideInfo]);
+
+  useEffect(() => {
+    if (!isExchangeTaggedOrder || !order?.id) {
+      setCustomerRecentOrders([]);
+      setCustomerRecentLoading(false);
+      setCustomerRecentError("");
+      return;
+    }
+    const customerName = String(
+      overrideInfo?.shippingAddress?.name ||
+      overrideInfo?.customer?.displayName ||
+      order.customer ||
+      ""
+    ).trim();
+    if (!exchangeCustomerPhone && customerName.length < 3) {
+      setCustomerRecentOrders([]);
+      setCustomerRecentLoading(false);
+      return;
+    }
+    const ctrl = new AbortController();
+    let cancelled = false;
+    setCustomerRecentLoading(true);
+    setCustomerRecentError("");
+    API.fetchCustomerRecentOrders({
+      phone: exchangeCustomerPhone,
+      customerName,
+      excludeOrderNumber: order.number,
+      excludeStore: store,
+      excludeOrderGid: order.id,
+      signal: ctrl.signal,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        const filtered = filterCustomerRecentOrders(res?.orders || [], {
+          currentStore: store,
+          currentOrderNumber: order.number,
+          currentOrderGid: order.id,
+        });
+        setCustomerRecentOrders(filtered);
+      })
+      .catch((e) => {
+        if (cancelled || e?.name === "AbortError") return;
+        setCustomerRecentError(e?.message || "Could not load customer previous orders.");
+      })
+      .finally(() => {
+        if (!cancelled) setCustomerRecentLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+    };
+  }, [isExchangeTaggedOrder, order?.id, order?.number, order?.customer, store, exchangeCustomerPhone, overrideInfo?.shippingAddress?.name, overrideInfo?.customer?.displayName]);
+
+  async function loadExchangeOrder(rawNumber, targetStore) {
+    const num = normalizeOrderNum(rawNumber);
+    const chosenStore = String(targetStore || exchangeManualStore || store || "irrakids").trim().toLowerCase() || "irrakids";
+    if (!num || !order) return;
+    if (
+      num === normalizeOrderNum(order.number) &&
+      chosenStore === String(store || "").trim().toLowerCase()
+    ) {
+      setExchangeOrderError("Cannot select the current exchange order itself. Pick the customer's older order.");
+      return;
+    }
+    setExchangeOrderLoading(true);
+    setExchangeOrderError("");
+    try {
+      const found = await API.searchOneByNumber(num, chosenStore);
+      if (!found) {
+        setExchangeOrderError(`${titleStore(chosenStore)} order #${num} not found.`);
+        return;
+      }
+      if (found.id === order.id) {
+        setExchangeOrderError("Cannot select the current exchange order itself.");
+        return;
+      }
+      let exOverride = null;
+      let enriched = found;
+      const [ovRes, poRes] = await Promise.allSettled([
+        authFetch(`/api/overrides?orders=${encodeURIComponent(normalizeOrderNum(found.number))}&store=${encodeURIComponent(chosenStore)}`, { headers: authHeaders() })
+          .then((r) => r.ok ? r.json() : null),
+        API.fetchPurchaseOrderBadges(found.variants, chosenStore),
+      ]);
+      if (ovRes.status === "fulfilled" && ovRes.value) {
+        exOverride = (ovRes.value.overrides || {})[normalizeOrderNum(found.number)] || null;
+      }
+      if (poRes.status === "fulfilled" && poRes.value) {
+        enriched = applyPurchaseOrderBadges(found, poRes.value.badges, poRes.value.stock);
+      }
+      const warnings = detectCombinedOrderWarnings(order, enriched);
+      setExchangeOrderEntry({
+        store: chosenStore,
+        order: enriched,
+        overrideInfo: exOverride,
+        warnings,
+      });
+      setExchangeLinkChecked(true);
+      setExchangeReturnedItems("");
+      setExchangeManualQuery("");
+      try {
+        requestAnimationFrame(() => {
+          exchangeOrderAnchorRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+        });
+      } catch {}
+    } catch (e) {
+      setExchangeOrderError(e?.message || "Failed to load the original order.");
+    } finally {
+      setExchangeOrderLoading(false);
+    }
+  }
+
+  function clearExchangeOrder() {
+    setExchangeOrderEntry(null);
+    setExchangeOrderError("");
+    setExchangeReturnedItems("");
+  }
+
+  async function handleExchangeAppendNote(targetOrderId, append, targetStore) {
+    try {
+      await API.appendNote(targetOrderId, append, targetStore);
+      setExchangeOrderEntry((prev) => {
+        if (!prev || prev.order?.id !== targetOrderId) return prev;
+        const prevNote = String(prev.order?.note || "").trim();
+        return { ...prev, order: { ...prev.order, note: prevNote ? `${prevNote}\n${append}` : append } };
+      });
+      setMessage("Original order note updated");
+      try { setTimeout(() => setMessage(null), 1400); } catch {}
+    } catch (e) {
+      setError(e?.message || "Failed to update original order note");
+    }
+  }
+
+  async function handleExchangeAddTag(targetOrderId, tag, targetStore) {
+    try {
+      await API.addTag(targetOrderId, tag, targetStore);
+      setExchangeOrderEntry((prev) => {
+        if (!prev || prev.order?.id !== targetOrderId) return prev;
+        return { ...prev, order: { ...prev.order, tags: Array.from(new Set([...(prev.order?.tags || []), tag])) } };
+      });
+      setMessage("Original order tag added");
+      try { setTimeout(() => setMessage(null), 1400); } catch {}
+    } catch (e) {
+      setError(e?.message || "Failed to add tag");
+    }
+  }
+
+  async function handleExchangeRemoveTag(targetOrderId, tag, targetStore) {
+    try {
+      await API.removeTag(targetOrderId, tag, targetStore);
+      setExchangeOrderEntry((prev) => {
+        if (!prev || prev.order?.id !== targetOrderId) return prev;
+        return { ...prev, order: { ...prev.order, tags: (prev.order?.tags || []).filter((t) => t !== tag) } };
+      });
+      setMessage("Original order tag removed");
+      try { setTimeout(() => setMessage(null), 1400); } catch {}
+    } catch (e) {
+      setError(e?.message || "Failed to remove tag");
+    }
+  }
+
+  function formatShortOrderDate(iso) {
+    if (!iso) return "—";
+    try {
+      return new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+    } catch {
+      return String(iso).slice(0, 10);
+    }
+  }
+
+  function renderExchangePickerSection({ compact = false } = {}) {
+    if (!isExchangeTaggedOrder) return null;
+    const loadedNum = normalizeOrderNum(exchangeOrderEntry?.order?.number);
+    const loadedStore = String(exchangeOrderEntry?.store || "").toLowerCase();
+    return (
+      <div className={`${compact ? "" : "px-4 py-3 border-t border-gray-100"}`}>
+        <div className="rounded-xl border-2 border-amber-300 bg-amber-50/70 p-3 space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2 py-0.5 rounded-md bg-amber-600 text-white text-[11px] font-extrabold uppercase tracking-wider">
+                  ⇄ Exchange (ch)
+                </span>
+                <span className="text-sm font-bold text-gray-900">
+                  Verify &amp; link the original exchanged order
+                </span>
+              </div>
+              <div className="text-xs text-amber-950/80 mt-0.5">
+                Pick one of the customer&apos;s previous orders from Irrakids or Irranova below, or enter the order number manually to verify it under this order.
+              </div>
+            </div>
+            {loadedNum && (
+              <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-bold border ${
+                exchangeLinkChecked
+                  ? "bg-emerald-100 text-emerald-900 border-emerald-300"
+                  : "bg-white text-amber-900 border-amber-300"
+              }`}>
+                {exchangeLinkChecked ? `✓ Linked: #${loadedNum} (${titleStore(loadedStore)})` : `Viewing #${loadedNum}`}
+              </span>
+            )}
+          </div>
+
+          {/* Customer's previous orders from BOTH stores */}
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-bold uppercase tracking-wide text-amber-900">
+              Customer&apos;s previous orders (Irrakids &amp; Irranova)
+            </div>
+            {customerRecentLoading ? (
+              <div className="rounded-lg border border-amber-200 bg-white/80 px-3 py-2 text-xs text-gray-600">
+                Loading customer&apos;s previous orders from both stores…
+              </div>
+            ) : customerRecentError ? (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                {customerRecentError}
+              </div>
+            ) : customerRecentOrders.length === 0 ? (
+              <div className="rounded-lg border border-amber-200 bg-white/80 px-3 py-2 text-xs text-gray-600">
+                No previous orders found automatically for this customer. Enter the old order number manually below.
+              </div>
+            ) : (
+              <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5">
+                {customerRecentOrders.map((prevOrd) => {
+                  const pNum = normalizeOrderNum(prevOrd.number);
+                  const pStore = String(prevOrd.store || "irrakids").toLowerCase();
+                  const isLoaded = loadedNum === pNum && loadedStore === pStore;
+                  const isIrranova = pStore === "irranova";
+                  return (
+                    <button
+                      key={`${pStore}-${prevOrd.id || pNum}`}
+                      type="button"
+                      disabled={exchangeOrderLoading}
+                      onClick={() => loadExchangeOrder(pNum, pStore)}
+                      className={`w-full text-left rounded-xl border px-3 py-2 transition flex flex-wrap items-center justify-between gap-2 ${
+                        isLoaded
+                          ? "border-amber-500 bg-amber-100/90 ring-2 ring-amber-300"
+                          : "border-amber-200 bg-white hover:bg-amber-50"
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-sm font-extrabold text-gray-900">#{pNum}</span>
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase border ${
+                            isIrranova
+                              ? "bg-purple-100 text-purple-800 border-purple-200"
+                              : "bg-blue-100 text-blue-800 border-blue-200"
+                          }`}>
+                            {titleStore(pStore)}
+                          </span>
+                          <span className="text-xs font-semibold text-gray-600">
+                            {formatShortOrderDate(prevOrd.created_at)}
+                          </span>
+                          <span className="text-xs font-bold text-gray-800">
+                            {formatMoney(prevOrd.total_price)}{prevOrd.currency_code ? ` ${prevOrd.currency_code}` : " DH"}
+                          </span>
+                          {prevOrd.cancelled_at ? (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-red-100 text-red-800">Cancelled</span>
+                          ) : prevOrd.fulfillment_status ? (
+                            <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                              String(prevOrd.fulfillment_status).toUpperCase() === "FULFILLED"
+                                ? "bg-green-100 text-green-800"
+                                : "bg-yellow-100 text-yellow-800"
+                            }`}>
+                              {String(prevOrd.fulfillment_status).replace(/_/g, " ")}
+                            </span>
+                          ) : null}
+                        </div>
+                        {prevOrd.item_summary && (
+                          <div className="text-[11px] text-gray-600 truncate mt-0.5">{prevOrd.item_summary}</div>
+                        )}
+                      </div>
+                      <span className={`px-2.5 py-1 rounded-lg text-xs font-bold shrink-0 ${
+                        isLoaded
+                          ? "bg-amber-600 text-white"
+                          : "bg-amber-100 text-amber-900 border border-amber-300"
+                      }`}>
+                        {isLoaded ? "Viewing below" : "Verify"}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Manual order number entry */}
+          <div className="border-t border-amber-200 pt-2.5 space-y-2">
+            <div className="text-[11px] font-bold uppercase tracking-wide text-amber-900">
+              Or enter the exchanged order number manually
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={exchangeManualStore}
+                onChange={(e) => setExchangeManualStore(e.target.value)}
+                className="text-xs font-bold border border-amber-300 bg-white rounded-lg px-2.5 py-1.5 text-gray-800"
+              >
+                <option value="irrakids">Irrakids</option>
+                <option value="irranova">Irranova</option>
+              </select>
+              <span className="text-xs font-bold text-amber-800">#</span>
+              <input
+                value={exchangeManualQuery}
+                onChange={(e) => setExchangeManualQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    loadExchangeOrder(exchangeManualQuery, exchangeManualStore);
+                  }
+                }}
+                placeholder="Enter old order # (e.g. 182900)"
+                className="flex-1 min-w-[160px] text-sm border border-amber-300 bg-white rounded-lg px-3 py-1.5 outline-none focus:ring-2 focus:ring-amber-300"
+              />
+              <button
+                type="button"
+                onClick={() => loadExchangeOrder(exchangeManualQuery, exchangeManualStore)}
+                disabled={exchangeOrderLoading || !exchangeManualQuery.trim()}
+                className="px-3 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-bold hover:bg-amber-700 disabled:opacity-50"
+              >
+                {exchangeOrderLoading ? "Loading…" : "Load order"}
+              </button>
+            </div>
+            {exchangeOrderError && (
+              <div className="rounded-lg bg-red-50 border border-red-200 px-2.5 py-1.5 text-xs text-red-700">
+                {exchangeOrderError}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
   const activeLinkedEntries = useMemo(
     () => (isPrimaryIrrakids && hasOtherStoreItems ? linkedStoreEntries : []),
     [isPrimaryIrrakids, hasOtherStoreItems, linkedStoreEntries],
@@ -2229,6 +2640,29 @@ export default function OrderLookup({ showPages = false, active = true }){
       });
     }
 
+    if (key === "exchange-order") {
+      if (!exchangeOrderEntry) return null;
+      return renderGuideFrame({
+        title: `Exchange — Original #${normalizeOrderNum(exchangeOrderEntry.order?.number)}`,
+        subtitle: "Verify the customer's original order and check the box to link it as the exchanged order.",
+        children: (
+          <LinkedOrderVerificationCard
+            mode="exchange"
+            entry={exchangeOrderEntry}
+            primaryOrderNumber={order.number}
+            isSelectedAsExchange={exchangeLinkChecked}
+            onToggleSelectedAsExchange={setExchangeLinkChecked}
+            exchangeReturnedItems={exchangeReturnedItems}
+            onChangeExchangeReturnedItems={setExchangeReturnedItems}
+            onRemove={clearExchangeOrder}
+            onAppendNote={handleExchangeAppendNote}
+            onAddTag={handleExchangeAddTag}
+            onRemoveTag={handleExchangeRemoveTag}
+          />
+        ),
+      });
+    }
+
     if (key.startsWith("linked-")) {
       const idx = Number(key.split("-")[1]);
       const entry = activeLinkedEntries[idx];
@@ -2269,6 +2703,7 @@ export default function OrderLookup({ showPages = false, active = true }){
                 After fulfillment, the delivery label flow is already warming up in the background, so the popup opens much faster.
               </div>
             </div>
+            {renderExchangePickerSection({ compact: true })}
             {renderCrossStoreSection({ compact: true })}
             {renderCombinedParcelSummaryCard({ compact: true })}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -2981,7 +3416,25 @@ export default function OrderLookup({ showPages = false, active = true }){
                 )}
               </div>
             </div>
+            {renderExchangePickerSection()}
             {renderCrossStoreSection()}
+          </div>
+        )}
+        {!loading && order && isExchangeTaggedOrder && exchangeOrderEntry && (
+          <div ref={exchangeOrderAnchorRef}>
+            <LinkedOrderVerificationCard
+              mode="exchange"
+              entry={exchangeOrderEntry}
+              primaryOrderNumber={order.number}
+              isSelectedAsExchange={exchangeLinkChecked}
+              onToggleSelectedAsExchange={setExchangeLinkChecked}
+              exchangeReturnedItems={exchangeReturnedItems}
+              onChangeExchangeReturnedItems={setExchangeReturnedItems}
+              onRemove={clearExchangeOrder}
+              onAppendNote={handleExchangeAppendNote}
+              onAddTag={handleExchangeAddTag}
+              onRemoveTag={handleExchangeRemoveTag}
+            />
           </div>
         )}
         {!loading && order && activeLinkedEntries.length > 0 && (
@@ -3145,6 +3598,19 @@ export default function OrderLookup({ showPages = false, active = true }){
                   You checked “Also has item(s) from Irranova” but haven’t added an Irranova order yet. Add it first or uncheck the box.
                 </p>
               )}
+              {activeExchangePayload && (
+                <div className="mt-3 rounded-xl border border-amber-300 bg-amber-50 p-3 text-left text-xs text-amber-950 space-y-1">
+                  <div className="font-bold text-amber-900">
+                    ⇄ Exchanged Order: #{activeExchangePayload.order_number} ({titleStore(activeExchangePayload.store)})
+                  </div>
+                  <div>
+                    This old order number will be saved on the Delivery &amp; Merchant order (and will <strong>not</strong> be re-fulfilled).
+                  </div>
+                  {activeExchangePayload.returned_items && (
+                    <div>Returned items: <strong>{activeExchangePayload.returned_items}</strong></div>
+                  )}
+                </div>
+              )}
               {activeLinkedEntries.length > 0 && (
                 <div className="mt-3 rounded-xl border border-purple-200 bg-purple-50 p-3 text-left text-xs text-purple-950 space-y-1">
                   <div className="font-bold text-purple-900">
@@ -3213,12 +3679,21 @@ export default function OrderLookup({ showPages = false, active = true }){
                         combinedCashAmount,
                       }
                     : null;
+                  const exchangePayload = activeExchangePayload;
+                  const exchangeInfo = exchangePayload
+                    ? {
+                        orderNumber: exchangePayload.order_number,
+                        store: exchangePayload.store,
+                        returnedItems: exchangePayload.returned_items || "",
+                      }
+                    : null;
                   const queuedOrder = buildFulfilledQueueOrder(order, foData);
                   const queueId = enqueueFulfilledOrder(queuedOrder, {
                     fulfillState: "pending",
                     statusKey: "fulfilling",
                     statusLabel: "Fulfilling…",
                     combinedInfo,
+                    exchangeInfo,
                     displayOrderName: linkedPayload.length > 0
                       ? formatCombinedDisplayName(order.number, linkedPayload)
                       : `#${normalizeOrderNum(order.number)}`,
@@ -3236,6 +3711,7 @@ export default function OrderLookup({ showPages = false, active = true }){
                     groups,
                     linkedOrders: linkedPayload,
                     combinedCashAmount,
+                    exchangeOrder: exchangePayload,
                   });
                   const labelMsg = linkedPayload.length > 0
                     ? `Combined order ${formatCombinedDisplayName(order.number, linkedPayload)} is fulfilling in the side queue.`
@@ -3367,6 +3843,11 @@ export default function OrderLookup({ showPages = false, active = true }){
                             + {lo.orderName} ({lo.store || "irranova"})
                           </span>
                         ))}
+                        {item.exchangeInfo?.orderNumber && (
+                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300">
+                            ⇄ #{normalizeOrderNum(item.exchangeInfo.orderNumber)}
+                          </span>
+                        )}
                       </div>
                       <div className="text-[11px] text-gray-500 truncate">
                         {item.companyName || item.order?.customer || "Preparing…"}
@@ -3616,6 +4097,11 @@ export default function OrderLookup({ showPages = false, active = true }){
                 })),
                 combinedCashAmount: effectiveCombinedCash,
               } : null}
+              exchangeInfo={activeExchangePayload ? {
+                orderNumber: activeExchangePayload.order_number,
+                store: activeExchangePayload.store,
+                returnedItems: activeExchangePayload.returned_items || "",
+              } : null}
               onClose={() => setShowDeliveryPopup(false)}
               onQueued={handleForegroundPrintQueued}
             />
@@ -3642,6 +4128,7 @@ export default function OrderLookup({ showPages = false, active = true }){
               autoRunWhenHidden={true}
               prepared={queueItem.prepared || null}
               combinedInfo={queueItem.combinedInfo || null}
+              exchangeInfo={queueItem.exchangeInfo || null}
               onClose={() => {}}
               onQueued={(payload) => handleQueueItemQueued(queueItem.queueId, payload)}
               onStateChange={(nextState) => handleQueueItemStateChange(queueItem.queueId, nextState)}

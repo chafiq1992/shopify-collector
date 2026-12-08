@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildExchangeOrderPayload,
   buildLinkedFulfillPayload,
   calculateCombinedCashAmount,
   canDispatchWithPriceCheck,
   detectCombinedOrderWarnings,
   envoyItemMatchesOrderOrLinked,
+  filterCustomerRecentOrders,
   formatCombinedDisplayName,
+  hasExchangeTag,
   isCombinedPriceConfirmationRequired,
 } from "../src/lib/crossStoreCombine.js";
 import {
@@ -142,4 +145,44 @@ test("parses shared screenshot timeline and comments for both primary and linked
   assert.deepEqual(comments, ["Customer asked to deliver after 4pm", "Keep together with Irrakids"]);
   assert.equal(formatSalesChannelLabel("web"), "Online Store");
   assert.equal(formatSalesChannelLabel("iphone"), "Mobile App");
+});
+
+test("detects ch exchange tag, excludes current order from customer recent history, and builds exchange payload", () => {
+  assert.equal(hasExchangeTag({ tags: ["cod 08/12/26", "CH"] }), true);
+  assert.equal(hasExchangeTag(["ch ", "12livery"]), true);
+  assert.equal(hasExchangeTag({ tags: ["chafiq", "chaussure", "pc"] }), false);
+  assert.equal(hasExchangeTag(null), false);
+
+  const filtered = filterCustomerRecentOrders(
+    [
+      { store: "irrakids", id: "gid://shopify/Order/10", number: "183500", created_at: "2026-12-08T12:00:00Z" },
+      { store: "irranova", id: "gid://shopify/Order/20", number: "110827", created_at: "2026-12-05T10:00:00Z" },
+      { store: "irrakids", id: "gid://shopify/Order/9", number: "182900", created_at: "2026-12-07T09:00:00Z" },
+      { store: "irranova", id: "gid://shopify/Order/20", number: "110827", created_at: "2026-12-05T10:00:00Z" },
+    ],
+    {
+      currentStore: "irrakids",
+      currentOrderNumber: "#183500",
+      currentOrderGid: "gid://shopify/Order/10",
+    },
+  );
+  assert.deepEqual(
+    filtered.map((o) => `${o.store}:#${o.number}`),
+    ["irrakids:#182900", "irranova:#110827"],
+  );
+
+  const entry = {
+    store: "irranova",
+    order: { id: "gid://shopify/Order/20", number: "#110827" },
+  };
+  assert.equal(buildExchangeOrderPayload(entry, { enabled: false }), null);
+  assert.deepEqual(
+    buildExchangeOrderPayload(entry, { enabled: true, returnedItems: "Blue Sneakers 40" }),
+    {
+      order_number: "110827",
+      store: "irranova",
+      order_gid: "gid://shopify/Order/20",
+      returned_items: "Blue Sneakers 40",
+    },
+  );
 });
